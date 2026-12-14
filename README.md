@@ -1,6 +1,6 @@
 # Sluice
 
-A small LLM inference server in Python and PyTorch, in the spirit of vLLM. It runs a sub-1B open-weight model and serves many users at once with continuous batching, a paged KV cache and token streaming. The transformer forward pass, cache, scheduler and sampler are written from scratch. The full spec is in [docs/SPEC.md](docs/SPEC.md); the day-by-day plan is in [docs/ROADMAP.md](docs/ROADMAP.md).
+A small LLM inference server in Python and PyTorch, in the spirit of vLLM. It runs a sub-1B open-weight model and serves many users at once with continuous batching, a paged KV cache and token streaming. The transformer forward pass, cache, scheduler and sampler are written from scratch. The full spec is in [docs/SPEC.md](docs/SPEC.md); the step-by-step plan is in [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ## What works today
 

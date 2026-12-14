@@ -1,6 +1,6 @@
 # Sluice spec
 
-Copied from Issa's "Build specs for four resume projects" doc (2026-12-14).
+Copied from Issa's "Build specs for four resume projects" doc.
 
 ## LLM inference server (Python and PyTorch)
 

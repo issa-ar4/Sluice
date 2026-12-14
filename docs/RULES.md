@@ -1,6 +1,6 @@
 # Rules for every project
 
-Copied from Issa's "Build specs for four resume projects" doc (2026-12-14) so every run has them without access to the doc.
+Copied from Issa's "Build specs for four resume projects" doc so every run has them without access to the doc.
 
 - Each run does the next unfinished milestone step in the spec. Check `git log` and the README's progress checklist to see what's already done. One step per run, roughly 50 to 300 lines of change.
 - Every run ends with the whole test suite passing. Never commit failing or skipped tests.
@@ -13,12 +13,12 @@ Copied from Issa's "Build specs for four resume projects" doc (2026-12-14) so ev
 - Assume a CPU-only Linux machine with limited disk. Steps marked **[Run locally]** need more hardware: write the scripts and instructions, test them on a small sample, and stop there.
 - Commit messages are short and imperative, like "add log compaction" or "fix election timeout reset".
 
-## How the daily schedule works
+## How the step plan works
 
-`docs/ROADMAP.md` splits the milestones into dated daily steps from 2026-12-14 to 2027-01-08. Each run:
+`docs/ROADMAP.md` splits the milestones into 26 numbered steps. Each run:
 
 1. Reads `docs/ROADMAP.md`, `git log` and the README checklist.
-2. Does the earliest unticked step whose date is today or earlier (catching up if behind).
+2. Does the next unticked step.
 3. Keeps the whole test suite green, ticks the step in `docs/ROADMAP.md` (and the README checklist when a milestone finishes), and pushes to `main`.
 
-The cloud build machine has limited disk and can't download every dataset (GroupLens refused the connection on 2026-12-14), so steps that need full-size data are written as scripts and tested on small samples or synthetic fixtures; the full runs are for a local machine.
+The cloud build machine has limited disk and can't download every dataset (GroupLens, for one), so steps that need full-size data are written as scripts and tested on small samples or synthetic fixtures; the full runs are for a local machine.
