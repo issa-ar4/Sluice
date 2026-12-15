@@ -6,13 +6,16 @@ A small LLM inference server in Python and PyTorch, in the spirit of vLLM. It ru
 
 - `sluice.model.config`: reads a Hugging Face `config.json` for a Llama-style model, fills in defaults, rejects configs it can't run (wrong architecture, rope scaling, head counts that don't divide), and works out how many bytes of KV cache one token needs.
 
-Weight loading, the forward pass, generation and serving are not written yet.
+- `sluice.model.weights`: loads a Hugging Face safetensors checkpoint (one file or sharded with an index) into plain PyTorch tensors, maps the names onto Sluice's own layer fields, checks every shape against the config, handles tied embeddings, and refuses checkpoints with missing or unexpected tensors.
+
+The forward pass, generation and serving are not written yet.
 
 ## Running the tests
 
-Requires Python 3.12.
+Requires Python 3.12. Tests run on CPU and use tiny random checkpoints, so they never download a model.
 
 ```sh
+pip install torch --index-url https://download.pytorch.org/whl/cpu   # or a CUDA build
 pip install -e ".[dev]"
 ruff check . && ruff format --check .
 pytest -q

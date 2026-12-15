@@ -8,10 +8,12 @@ version = "0.0.1"
 description = "A small LLM inference server with continuous batching and a paged KV cache"
 readme = "README.md"
 requires-python = ">=3.12"
-dependencies = []
+dependencies = ["torch>=2.4", "safetensors>=0.4"]
 
 [project.optional-dependencies]
-dev = ["pytest>=8", "ruff>=0.6"]
+# numpy is only needed by safetensors.torch.save_file, which tests use to write
+# tiny checkpoints.
+dev = ["pytest>=8", "ruff>=0.6", "numpy"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/sluice"]
