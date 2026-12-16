@@ -27,3 +27,16 @@ The target is HuggingFaceTB/SmolLM2-360M-Instruct: Apache 2.0, well under 1B par
 **Weights are converted to one dtype at load time.** Checkpoints are often stored in bfloat16. Tests and CPU runs use float32 so results can be compared tightly with the reference; GPU runs will use bfloat16 or float16.
 
 **Tests write their own checkpoints.** A fixture builds a tiny random model with exactly the names and shapes that `transformers` saves, writes it with `safetensors`, and loads it back. CI never downloads a real model.
+
+## Layers (`model/layers.py`)
+
+The layers are plain functions over tensors rather than `nn.Module`s. The weights already live in `ModelWeights`, and the forward pass will pass them in explicitly, which keeps the code close to the math and leaves nothing hidden in module state.
+
+Activations are laid out as `[tokens, ...]` with no batch dimension. A batch in the server is a flat list of tokens from many sequences, each with its own position, so every function here works on a run of tokens and takes positions as an argument where they matter.
+
+RMSNorm computes its statistics in float32 and casts back, the same as the reference. In float16, squaring a value above about 256 overflows, so a norm done entirely in half precision breaks on real activations. A test feeds it 300s to check.
+
+Rotary embeddings precompute cos and sin for every position up to the model's limit, then index them by each token's position, so positions can arrive in any order. The layout pairs element `i` with element `i + head_dim/2` (Hugging Face's "rotate half"), not neighbouring elements as in Meta's original code. Using the wrong one gives a model that loads fine and produces garbage, so the tests pin the layout against an explicit complex-number rotation. Another test checks the property RoPE exists for: a query-key score depends only on the distance between the two tokens. The angle math runs in float32 whatever the input dtype.
+
+The MLP is `down(silu(gate(x)) * up(x))`, with weights in the `[out, in]` layout checkpoints store, applied with `F.linear`.
+

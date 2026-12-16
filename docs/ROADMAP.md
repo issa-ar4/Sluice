@@ -6,7 +6,7 @@ Milestones from docs/SPEC.md split into 26 steps, each sized for one run. A run 
 
 - [x] Step 1 · M1 · Python package layout, CI (ruff + pytest), README, design notes, and model config parsing with validation and KV-cache sizing
 - [x] Step 2 · M1 · safetensors weight loading into PyTorch with name mapping; tests on a tiny random checkpoint
-- [ ] Step 3 · M1 · Embeddings, RMSNorm, rotary position embeddings and the MLP, with unit tests
+- [x] Step 3 · M1 · Embeddings, RMSNorm, rotary position embeddings and the MLP, with unit tests
 - [ ] Step 4 · M1 · Grouped-query attention and the full single-sequence forward pass; logits match the `transformers` reference within tolerance
 - [ ] Step 5 · M2 · Contiguous KV cache and greedy decoding that matches the reference token for token
 - [ ] Step 6 · M2 · Sampling: temperature, top-k, top-p and seeds

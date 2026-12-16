@@ -8,7 +8,9 @@ A small LLM inference server in Python and PyTorch, in the spirit of vLLM. It ru
 
 - `sluice.model.weights`: loads a Hugging Face safetensors checkpoint (one file or sharded with an index) into plain PyTorch tensors, maps the names onto Sluice's own layer fields, checks every shape against the config, handles tied embeddings, and refuses checkpoints with missing or unexpected tensors.
 
-The forward pass, generation and serving are not written yet.
+- `sluice.model.layers`: the pieces of a decoder layer, written from scratch as plain tensor functions: the token embedding lookup, RMSNorm, rotary position embeddings with precomputed tables, and the gated SiLU MLP.
+
+Attention, the full forward pass, generation and serving are not written yet.
 
 ## Running the tests
 
