@@ -10,11 +10,15 @@ A small LLM inference server in Python and PyTorch, in the spirit of vLLM. It ru
 
 - `sluice.model.layers`: the pieces of a decoder layer, written from scratch as plain tensor functions: the token embedding lookup, RMSNorm, rotary position embeddings with precomputed tables, and the gated SiLU MLP.
 
-Attention, the full forward pass, generation and serving are not written yet.
+- `sluice.model.attention`: causal grouped-query attention, where several query heads share one key/value head.
+
+- `sluice.model.llama`: the full forward pass. `Llama.from_pretrained(model_dir)` loads a checkpoint, and calling the model on a sequence of token ids returns the logits for every position. Tests build the same random models in `transformers` and check the logits agree to within 1e-5 in float32, across plain, grouped and single key/value head layouts, tied embeddings and a full 128-token context.
+
+Generation, the KV cache and serving are not written yet.
 
 ## Running the tests
 
-Requires Python 3.12. Tests run on CPU and use tiny random checkpoints, so they never download a model.
+Requires Python 3.12. Tests run on CPU and use tiny random checkpoints, so they never download a model. `transformers` is installed with the dev extras as the reference to compare against.
 
 ```sh
 pip install torch --index-url https://download.pytorch.org/whl/cpu   # or a CUDA build
@@ -25,7 +29,7 @@ pytest -q
 
 ## Progress
 
-- [ ] 1. Foundations: CI, weight loading, single-sequence forward pass matching `transformers`
+- [x] 1. Foundations: CI, weight loading, single-sequence forward pass matching `transformers`
 - [ ] 2. Generation: contiguous KV cache, greedy decoding, sampling options
 - [ ] 3. Paged KV cache: block manager and block-table attention
 - [ ] 4. Continuous batching: scheduler, admission control, preemption

@@ -40,3 +40,10 @@ Rotary embeddings precompute cos and sin for every position up to the model's li
 
 The MLP is `down(silu(gate(x)) * up(x))`, with weights in the `[out, in]` layout checkpoints store, applied with `F.linear`.
 
+## Attention and the forward pass (`model/attention.py`, `model/llama.py`)
+
+- **Grouped-query attention.** Each key/value head is repeated so every query head has one to read, with neighbouring query heads sharing a head (query head `h` reads key/value head `h // queries_per_kv`), which is the grouping Hugging Face checkpoints use. Repeating is a copy for now. Once keys and values live in the KV cache, attention will read the shared heads in place instead, since saving that memory is the point of GQA.
+- **Precision.** Attention scores and the softmax run in float32 whatever the weights are, as RMSNorm and rotary embeddings already do. In bfloat16 the logits stay within a few hundredths of the float32 reference.
+- **Causal mask.** Future positions get a score of minus infinity before the softmax, so each token only sees itself and earlier tokens. A test checks that the logits for a prefix don't change when more tokens are added after it, which is the property the KV cache in the next step relies on.
+- **No `nn.Module`.** The model is a plain class holding the config, the weights and the rotary tables, and `forward` runs under `torch.inference_mode()`. Nothing here needs autograd, and plain tensors make it clear what the cache and the scheduler will touch.
+- **Checking against `transformers`.** Tests load the same random weights into `transformers`' `LlamaForCausalLM` (eager attention) and compare logits: within 1e-5 in float32, and within 1e-3 when the weights are scaled up so the logits are far from uniform. Norm weights are randomized too, so a norm that ignored its weight would fail. The cloud build machine can't download real checkpoints, so the same comparison on a real model such as SmolLM2-135M is for a local run.

@@ -12,8 +12,9 @@ dependencies = ["torch>=2.4", "safetensors>=0.4"]
 
 [project.optional-dependencies]
 # numpy is only needed by safetensors.torch.save_file, which tests use to write
-# tiny checkpoints.
-dev = ["pytest>=8", "ruff>=0.6", "numpy"]
+# tiny checkpoints. transformers is the reference the forward pass is checked
+# against in tests; Sluice's own code never imports it.
+dev = ["pytest>=8", "ruff>=0.6", "numpy", "transformers>=4.45"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/sluice"]
