@@ -28,14 +28,21 @@ def expand_kv(x: torch.Tensor, queries_per_kv: int) -> torch.Tensor:
 def causal_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
     """Attention where each token sees itself and the tokens before it.
 
-    ``q`` is ``[tokens, heads, head_dim]``; ``k`` and ``v`` are ``[tokens,
+    ``q`` is ``[q_tokens, heads, head_dim]``; ``k`` and ``v`` are ``[kv_tokens,
     kv_heads, head_dim]`` with ``heads`` a multiple of ``kv_heads``. Returns
-    ``[tokens, heads, head_dim]``. Scores and the softmax are computed in
-    float32 whatever the input dtype, because half-precision exponentials lose
-    too much on long sequences.
+    ``[q_tokens, heads, head_dim]``.
+
+    The queries are the last ``q_tokens`` of the ``kv_tokens`` positions, so
+    ``kv_tokens`` may be longer than ``q_tokens``: that is a decode step, where
+    the new token attends to keys already held in the KV cache. Query ``i``
+    sits at position ``kv_tokens - q_tokens + i`` and sees keys up to there.
+
+    Scores and the softmax are computed in float32 whatever the input dtype,
+    because half-precision exponentials lose too much on long sequences.
     """
-    tokens, heads, head_dim = q.shape
-    if k.shape != v.shape or k.shape[0] != tokens or k.shape[2] != head_dim:
+    q_tokens, heads, head_dim = q.shape
+    kv_tokens = k.shape[0]
+    if k.shape != v.shape or kv_tokens < q_tokens or k.shape[2] != head_dim:
         raise ValueError(
             f"mismatched shapes q={tuple(q.shape)} k={tuple(k.shape)} v={tuple(v.shape)}"
         )
@@ -47,9 +54,12 @@ def causal_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch
 
     # Move heads first: [heads, tokens, head_dim].
     qh, kh, vh = (t.transpose(0, 1).float() for t in (q, k, v))
-    scores = qh @ kh.transpose(1, 2) / math.sqrt(head_dim)  # [heads, tokens, tokens]
-    future = torch.ones(tokens, tokens, dtype=torch.bool, device=q.device).triu(1)
+    scores = qh @ kh.transpose(1, 2) / math.sqrt(head_dim)  # [heads, q_tokens, kv_tokens]
+    # Key j is in query i's future when j > i + offset.
+    future = torch.ones(q_tokens, kv_tokens, dtype=torch.bool, device=q.device).triu(
+        kv_tokens - q_tokens + 1
+    )
     scores = scores.masked_fill(future, float("-inf"))
     weights = torch.softmax(scores, dim=-1)
-    out = weights @ vh  # [heads, tokens, head_dim]
+    out = weights @ vh  # [heads, q_tokens, head_dim]
     return out.transpose(0, 1).to(q.dtype)

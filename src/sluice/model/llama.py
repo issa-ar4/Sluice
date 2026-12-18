@@ -7,6 +7,7 @@ from pathlib import Path
 import torch
 import torch.nn.functional as F
 
+from sluice.kvcache.contiguous import ContiguousKVCache
 from sluice.model.attention import causal_attention
 from sluice.model.config import ModelConfig
 from sluice.model.layers import Rope, embed, mlp, rms_norm
@@ -37,11 +38,16 @@ class Llama:
         return cls(cfg, load_weights(model_dir, cfg, dtype))
 
     @torch.inference_mode()
-    def forward(self, tokens: torch.Tensor) -> torch.Tensor:
+    def forward(self, tokens: torch.Tensor, cache: ContiguousKVCache | None = None) -> torch.Tensor:
         """Logits for every position of one sequence.
 
         ``tokens`` is a 1-D tensor of token ids. Returns ``[tokens, vocab_size]``;
         row ``t`` scores the token that would come after position ``t``.
+
+        With a ``cache``, ``tokens`` continue the sequence the cache already
+        holds: they take positions ``len(cache) ..``, attend to the cached
+        keys and values as well as each other, and are added to the cache.
+        Without one, ``tokens`` are the whole sequence from position 0.
         """
         if tokens.dim() != 1:
             raise ValueError(
@@ -49,16 +55,24 @@ class Llama:
             )
         if tokens.numel() == 0:
             raise ValueError("empty sequence")
-        if tokens.numel() > self.cfg.max_position_embeddings:
+        start = len(cache) if cache is not None else 0
+        end = start + tokens.numel()
+        if end > self.cfg.max_position_embeddings:
             raise ValueError(
-                f"sequence of {tokens.numel()} tokens is longer than the model's "
+                f"sequence of {end} tokens is longer than the model's "
                 f"{self.cfg.max_position_embeddings} positions"
             )
-        positions = torch.arange(tokens.numel(), device=tokens.device)
+        if cache is not None and end > cache.capacity:
+            raise ValueError(f"cache holds {cache.capacity} tokens, sequence needs {end}")
+        positions = torch.arange(start, end, device=tokens.device)
         x = embed(tokens, self.weights.embed)
-        for layer in self.weights.layers:
+        for i, layer in enumerate(self.weights.layers):
             x = x + self._attention(
-                rms_norm(x, layer.attn_norm, self.cfg.rms_norm_eps), layer, positions
+                rms_norm(x, layer.attn_norm, self.cfg.rms_norm_eps),
+                layer,
+                positions,
+                cache,
+                i,
             )
             x = x + mlp(
                 rms_norm(x, layer.mlp_norm, self.cfg.rms_norm_eps),
@@ -66,12 +80,27 @@ class Llama:
                 layer.w_up,
                 layer.w_down,
             )
+        if cache is not None:
+            cache.advance(tokens.numel())
         x = rms_norm(x, self.weights.norm, self.cfg.rms_norm_eps)
         return F.linear(x, self.weights.lm_head)
 
     __call__ = forward
 
-    def _attention(self, x: torch.Tensor, w: LayerWeights, positions: torch.Tensor) -> torch.Tensor:
+    def new_cache(self, capacity: int | None = None) -> ContiguousKVCache:
+        """An empty cache sized for this model, in the weights' dtype and device."""
+        return ContiguousKVCache(
+            self.cfg, capacity, dtype=self.weights.embed.dtype, device=self.weights.embed.device
+        )
+
+    def _attention(
+        self,
+        x: torch.Tensor,
+        w: LayerWeights,
+        positions: torch.Tensor,
+        cache: ContiguousKVCache | None,
+        layer: int,
+    ) -> torch.Tensor:
         cfg = self.cfg
         tokens = x.shape[0]
         q = F.linear(x, w.wq).view(tokens, cfg.num_heads, cfg.head_dim)
@@ -79,5 +108,8 @@ class Llama:
         v = F.linear(x, w.wv).view(tokens, cfg.num_kv_heads, cfg.head_dim)
         q = self.rope.apply(q, positions)
         k = self.rope.apply(k, positions)
+        if cache is not None:
+            # Keys are cached after rotation, so each is rotated once, at its own position.
+            k, v = cache.write(layer, k, v)
         out = causal_attention(q, k, v)
         return F.linear(out.reshape(tokens, cfg.num_heads * cfg.head_dim), w.wo)

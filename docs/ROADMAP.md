@@ -8,7 +8,7 @@ Milestones from docs/SPEC.md split into 26 steps, each sized for one run. A run 
 - [x] Step 2 · M1 · safetensors weight loading into PyTorch with name mapping; tests on a tiny random checkpoint
 - [x] Step 3 · M1 · Embeddings, RMSNorm, rotary position embeddings and the MLP, with unit tests
 - [x] Step 4 · M1 · Grouped-query attention and the full single-sequence forward pass; logits match the `transformers` reference within tolerance
-- [ ] Step 5 · M2 · Contiguous KV cache and greedy decoding that matches the reference token for token
+- [x] Step 5 · M2 · Contiguous KV cache and greedy decoding that matches the reference token for token
 - [ ] Step 6 · M2 · Sampling: temperature, top-k, top-p and seeds
 - [ ] Step 7 · M2 · Repetition penalty, stop strings, max tokens; naive one-request baseline in `baselines/`
 - [ ] Step 8 · M3 · Block allocator with free list and reference counts, block tables; tests

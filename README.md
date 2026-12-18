@@ -14,7 +14,11 @@ A small LLM inference server in Python and PyTorch, in the spirit of vLLM. It ru
 
 - `sluice.model.llama`: the full forward pass. `Llama.from_pretrained(model_dir)` loads a checkpoint, and calling the model on a sequence of token ids returns the logits for every position. Tests build the same random models in `transformers` and check the logits agree to within 1e-5 in float32, across plain, grouped and single key/value head layouts, tied embeddings and a full 128-token context.
 
-Generation, the KV cache and serving are not written yet.
+- `sluice.kvcache`: a contiguous KV cache for one sequence. Each layer keeps a preallocated block of keys and values; a forward pass writes its new tokens' rows and attends over everything stored so far. `model(tokens, cache)` continues the cached sequence, and tests check that running a sequence one token at a time, or in chunks, gives the same logits as one full pass.
+
+- `sluice.generate.greedy_generate(model, prompt, max_new_tokens, eos_token_id)`: greedy decoding with a prefill pass over the prompt and then one cached decode step per token. Tests check it produces the same tokens as `transformers`' `generate(do_sample=False)` across grouped, multi-query, multi-head and tied-embedding models, stops on the end-of-sequence token, and stops at the model's last position.
+
+Sampling options, the paged KV cache, batching and serving are not written yet.
 
 ## Running the tests
 
