@@ -13,9 +13,10 @@ from __future__ import annotations
 import torch
 
 from sluice.model.llama import Llama
+from sluice.sampling import Sampler, SamplingParams
+from sluice.sampling.sampler import GREEDY
 
 
-@torch.inference_mode()
 def greedy_generate(
     model: Llama,
     prompt: list[int] | torch.Tensor,
@@ -28,6 +29,22 @@ def greedy_generate(
     after emitting ``eos_token_id`` (which is included in the result, as the
     ``transformers`` reference does), or when the model runs out of positions.
     Ties between equal logits go to the lowest token id.
+    """
+    return generate(model, prompt, max_new_tokens, GREEDY, eos_token_id)
+
+
+@torch.inference_mode()
+def generate(
+    model: Llama,
+    prompt: list[int] | torch.Tensor,
+    max_new_tokens: int,
+    params: SamplingParams = GREEDY,
+    eos_token_id: int | None = None,
+) -> list[int]:
+    """Continue ``prompt``, choosing each token as ``params`` says.
+
+    Stops as ``greedy_generate`` does. With the same seed and the same
+    parameters the output is the same on every run.
     """
     if max_new_tokens < 0:
         raise ValueError(f"max_new_tokens must be non-negative, got {max_new_tokens}")
@@ -43,10 +60,11 @@ def greedy_generate(
 
     # The last new token is never fed back, so the cache needs one row less.
     cache = model.new_cache(min(limit, prompt.numel() + max(max_new_tokens - 1, 1)))
+    sample = Sampler(params)
     out: list[int] = []
     logits = model(prompt, cache)[-1]
     while len(out) < max_new_tokens:
-        token = int(torch.argmax(logits))
+        token = sample(logits)
         out.append(token)
         if token == eos_token_id or len(out) == max_new_tokens or len(cache) == cache.capacity:
             break

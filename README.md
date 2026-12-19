@@ -18,7 +18,9 @@ A small LLM inference server in Python and PyTorch, in the spirit of vLLM. It ru
 
 - `sluice.generate.greedy_generate(model, prompt, max_new_tokens, eos_token_id)`: greedy decoding with a prefill pass over the prompt and then one cached decode step per token. Tests check it produces the same tokens as `transformers`' `generate(do_sample=False)` across grouped, multi-query, multi-head and tied-embedding models, stops on the end-of-sequence token, and stops at the model's last position.
 
-Sampling options, the paged KV cache, batching and serving are not written yet.
+- `sluice.sampling` and `sluice.generate.generate(model, prompt, max_new_tokens, params)`: temperature, top-k and top-p sampling, each checked against the matching `transformers` logits processor on random logits. A seed makes a request's output the same on every run; without one, each request gets a fresh seed. Temperature 0 or top-k of 1 gives exactly the greedy output.
+
+Repetition penalty and stop strings, the paged KV cache, batching and serving are not written yet.
 
 ## Running the tests
 
