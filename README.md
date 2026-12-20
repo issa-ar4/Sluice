@@ -20,7 +20,11 @@ A small LLM inference server in Python and PyTorch, in the spirit of vLLM. It ru
 
 - `sluice.sampling` and `sluice.generate.generate(model, prompt, max_new_tokens, params)`: temperature, top-k and top-p sampling, each checked against the matching `transformers` logits processor on random logits. A seed makes a request's output the same on every run; without one, each request gets a fresh seed. Temperature 0 or top-k of 1 gives exactly the greedy output.
 
-Repetition penalty and stop strings, the paged KV cache, batching and serving are not written yet.
+- `sluice.generate.complete(model, prompt, params, eos_token_id, decode)`: one request run to the end, with a repetition penalty, extra stop tokens, stop strings checked against the decoded text (and cut from it, as in the OpenAI API), and `max_tokens`. It reports why it stopped. Greedy decoding with a repetition penalty gives the same tokens as `transformers`. `sluice.tokenizer` loads a model's `tokenizer.json` with Hugging Face `tokenizers`.
+
+- `sluice.baselines.NaiveServer`: the simplest possible server, one request at a time from start to finish. It records time to first token, time between tokens and throughput, the numbers the batching engine will be compared on.
+
+The paged KV cache, batching and serving are not written yet.
 
 ## Running the tests
 
@@ -36,7 +40,7 @@ pytest -q
 ## Progress
 
 - [x] 1. Foundations: CI, weight loading, single-sequence forward pass matching `transformers`
-- [ ] 2. Generation: contiguous KV cache, greedy decoding, sampling options
+- [x] 2. Generation: contiguous KV cache, greedy decoding, sampling options
 - [ ] 3. Paged KV cache: block manager and block-table attention
 - [ ] 4. Continuous batching: scheduler, admission control, preemption
 - [ ] 5. Prefix caching with copy-on-write, chunked prefill

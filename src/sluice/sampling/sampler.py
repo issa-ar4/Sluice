@@ -1,9 +1,12 @@
-"""Temperature, top-k and top-p sampling, with seeds for reproducible output.
+"""Repetition penalty, temperature, top-k and top-p, with seeds for repeatable output.
 
 Each option reshapes the model's next-token distribution before one token is
 drawn from it. They run in the order ``transformers`` uses, so a test can
 check every step against it:
 
+0. **Repetition penalty** makes every token already in the prompt or the
+   output less likely: a positive logit is divided by the penalty, a negative
+   one multiplied by it. It applies to greedy decoding too.
 1. **Temperature** divides the logits. Below 1 the distribution sharpens
    toward the likeliest tokens; above 1 it flattens. A temperature of 0 means
    greedy decoding: always the single most likely token.
@@ -13,6 +16,10 @@ check every step against it:
    model keeps a handful of tokens, an unsure one keeps many.
 
 Dropped tokens get a logit of minus infinity, so they have probability zero.
+
+``SamplingParams`` also holds when to stop: ``max_tokens``, extra stop token
+ids, and stop strings, which ``sluice.generate`` checks against the decoded
+text.
 """
 
 from __future__ import annotations
@@ -25,17 +32,24 @@ import torch
 
 @dataclass(frozen=True)
 class SamplingParams:
-    """How to pick tokens for one request.
+    """How to pick tokens for one request, and when to stop.
 
-    ``top_k = 0`` and ``top_p = 1.0`` turn those filters off. ``seed`` makes a
-    request's output repeatable; without one, each request draws a fresh
-    random seed.
+    ``top_k = 0``, ``top_p = 1.0`` and ``repetition_penalty = 1.0`` turn those
+    options off. ``seed`` makes a request's output repeatable; without one,
+    each request draws a fresh random seed. Generation stops after
+    ``max_tokens`` new tokens, after any id in ``stop_token_ids`` (kept in the
+    output, like the end-of-sequence token), or as soon as the decoded text
+    contains one of ``stop`` (cut from the text).
     """
 
     temperature: float = 1.0
     top_k: int = 0
     top_p: float = 1.0
     seed: int | None = None
+    repetition_penalty: float = 1.0
+    max_tokens: int = 16
+    stop: tuple[str, ...] = ()
+    stop_token_ids: tuple[int, ...] = ()
 
     def __post_init__(self) -> None:
         if not self.temperature >= 0:  # also rejects NaN
@@ -46,6 +60,17 @@ class SamplingParams:
             raise ValueError(f"top_p must be in (0, 1], got {self.top_p}")
         if self.seed is not None and not 0 <= self.seed < 2**63:
             raise ValueError(f"seed must be in [0, 2**63), got {self.seed}")
+        if not self.repetition_penalty > 0:
+            raise ValueError(f"repetition_penalty must be > 0, got {self.repetition_penalty}")
+        if self.max_tokens < 0:
+            raise ValueError(f"max_tokens must be >= 0, got {self.max_tokens}")
+        # Lists are accepted and stored as tuples so the params stay hashable.
+        object.__setattr__(self, "stop", tuple(self.stop))
+        object.__setattr__(self, "stop_token_ids", tuple(self.stop_token_ids))
+        if any(not isinstance(s, str) or not s for s in self.stop):
+            raise ValueError(f"stop strings must be non-empty strings, got {self.stop}")
+        if any(t < 0 for t in self.stop_token_ids):
+            raise ValueError(f"stop token ids must be >= 0, got {self.stop_token_ids}")
 
     @property
     def greedy(self) -> bool:
@@ -53,6 +78,26 @@ class SamplingParams:
 
 
 GREEDY = SamplingParams(temperature=0.0)
+
+
+def apply_repetition_penalty(
+    logits: torch.Tensor, previous: torch.Tensor, penalty: float
+) -> torch.Tensor:
+    """Make every token in ``previous`` less likely, as ``transformers`` does.
+
+    A positive logit is divided by ``penalty`` and a negative one multiplied by
+    it, so both move toward less likely when ``penalty > 1``. Each token is
+    penalized once however often it appeared. Returns float32 logits.
+    """
+    out = logits.float().clone()
+    if penalty == 1.0 or previous.numel() == 0:
+        return out
+    ids = previous.to(device=out.device, dtype=torch.long).unique()
+    if ids.min() < 0 or ids.max() >= out.numel():
+        raise ValueError(f"token ids must be in [0, {out.numel()})")
+    picked = out[ids]
+    out[ids] = torch.where(picked < 0, picked * penalty, picked / penalty)
+    return out
 
 
 def filter_logits(logits: torch.Tensor, params: SamplingParams) -> torch.Tensor:
@@ -100,8 +145,14 @@ class Sampler:
         self.seed = params.seed if params.seed is not None else secrets.randbits(63)
         self.generator = torch.Generator(device="cpu").manual_seed(self.seed)
 
-    def __call__(self, logits: torch.Tensor) -> int:
-        """The next token id, given the last position's logits."""
+    def __call__(self, logits: torch.Tensor, previous: torch.Tensor | None = None) -> int:
+        """The next token id, given the last position's logits.
+
+        ``previous`` holds the prompt and the tokens produced so far, which the
+        repetition penalty needs.
+        """
+        if self.params.repetition_penalty != 1.0 and previous is not None:
+            logits = apply_repetition_penalty(logits, previous, self.params.repetition_penalty)
         if self.params.greedy:
             # argmax picks the lowest id among equal logits, as transformers does.
             return int(torch.argmax(logits))
