@@ -24,7 +24,9 @@ A small LLM inference server in Python and PyTorch, in the spirit of vLLM. It ru
 
 - `sluice.baselines.NaiveServer`: the simplest possible server, one request at a time from start to finish. It records time to first token, time between tokens and throughput, the numbers the batching engine will be compared on.
 
-The paged KV cache, batching and serving are not written yet.
+- `sluice.kvcache.blocks`: the bookkeeping for a paged KV cache. Memory is cut into blocks of 16 token slots, handed out from a free list, and each sequence gets a block table listing its blocks in order, so it takes a new block only when its last one is full and wastes at most one partly filled block. Blocks have reference counts, so sequences that share a prefix can share its blocks. A randomized test runs 3,000 mixed allocate, grow, share and free operations and checks after each one that no block is lost or owned twice.
+
+Attention that reads through block tables, batching and serving are not written yet.
 
 ## Running the tests
 

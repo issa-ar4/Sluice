@@ -11,7 +11,7 @@ Milestones from docs/SPEC.md split into 26 steps, each sized for one run. A run 
 - [x] Step 5 · M2 · Contiguous KV cache and greedy decoding that matches the reference token for token
 - [x] Step 6 · M2 · Sampling: temperature, top-k, top-p and seeds
 - [x] Step 7 · M2 · Repetition penalty, stop strings, max tokens; naive one-request baseline in `baselines/`
-- [ ] Step 8 · M3 · Block allocator with free list and reference counts, block tables; tests
+- [x] Step 8 · M3 · Block allocator with free list and reference counts, block tables; tests
 - [ ] Step 9 · M3 · Attention that reads through block tables; output matches the contiguous cache
 - [ ] Step 10 · M3 · Batched forward over sequences of different lengths; fragmentation tests
 - [ ] Step 11 · M4 · Scheduler queues (waiting, running, preempted) with admission control
