@@ -14,7 +14,7 @@ example a prompt prefix that several requests have in common. A shared block
 is returned to the free list only when the last sequence using it lets go.
 
 This module only does the bookkeeping. The tensors that hold the keys and
-values, and attention that reads through a block table, come next.
+values, and the reads through a block table, are in :mod:`sluice.kvcache.paged`.
 """
 
 from __future__ import annotations
@@ -160,6 +160,16 @@ class BlockTable:
         child.blocks = list(self.blocks)
         child.num_tokens = self.num_tokens
         return child
+
+    def truncate(self, n: int, allocator: BlockAllocator) -> None:
+        """Keep only the first ``n`` tokens, giving back blocks no longer needed."""
+        if not 0 <= n <= self.num_tokens:
+            raise ValueError(f"can't truncate a {self.num_tokens}-token sequence to {n}")
+        keep = blocks_for(n, self.block_size)
+        for b in reversed(self.blocks[keep:]):
+            allocator.free(b)
+        self.blocks = self.blocks[:keep]
+        self.num_tokens = n
 
     def free(self, allocator: BlockAllocator) -> None:
         """Give every block back and empty the table."""

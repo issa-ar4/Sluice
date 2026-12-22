@@ -8,6 +8,8 @@ import torch
 import torch.nn.functional as F
 
 from sluice.kvcache.contiguous import ContiguousKVCache
+from sluice.kvcache.paged import PagedKVCache
+from sluice.kvcache.protocol import KVCache
 from sluice.model.attention import causal_attention
 from sluice.model.config import ModelConfig
 from sluice.model.layers import Rope, embed, mlp, rms_norm
@@ -38,7 +40,7 @@ class Llama:
         return cls(cfg, load_weights(model_dir, cfg, dtype))
 
     @torch.inference_mode()
-    def forward(self, tokens: torch.Tensor, cache: ContiguousKVCache | None = None) -> torch.Tensor:
+    def forward(self, tokens: torch.Tensor, cache: KVCache | None = None) -> torch.Tensor:
         """Logits for every position of one sequence.
 
         ``tokens`` is a 1-D tensor of token ids. Returns ``[tokens, vocab_size]``;
@@ -93,12 +95,23 @@ class Llama:
             self.cfg, capacity, dtype=self.weights.embed.dtype, device=self.weights.embed.device
         )
 
+    def new_paged_cache(self, num_blocks: int, block_size: int | None = None) -> PagedKVCache:
+        """Block storage for many sequences, in the weights' dtype and device."""
+        kwargs = {} if block_size is None else {"block_size": block_size}
+        return PagedKVCache(
+            self.cfg,
+            num_blocks,
+            dtype=self.weights.embed.dtype,
+            device=self.weights.embed.device,
+            **kwargs,
+        )
+
     def _attention(
         self,
         x: torch.Tensor,
         w: LayerWeights,
         positions: torch.Tensor,
-        cache: ContiguousKVCache | None,
+        cache: KVCache | None,
         layer: int,
     ) -> torch.Tensor:
         cfg = self.cfg

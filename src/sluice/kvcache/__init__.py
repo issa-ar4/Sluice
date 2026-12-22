@@ -10,6 +10,8 @@ from sluice.kvcache.blocks import (
     blocks_that_fit,
 )
 from sluice.kvcache.contiguous import ContiguousKVCache
+from sluice.kvcache.paged import PagedKVCache, PagedSequence, gather_blocks
+from sluice.kvcache.protocol import KVCache
 
 __all__ = [
     "BLOCK_SIZE",
@@ -17,7 +19,11 @@ __all__ = [
     "BlockManager",
     "BlockTable",
     "ContiguousKVCache",
+    "KVCache",
     "OutOfBlocks",
+    "PagedKVCache",
+    "PagedSequence",
     "blocks_for",
     "blocks_that_fit",
+    "gather_blocks",
 ]

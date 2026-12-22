@@ -26,7 +26,9 @@ A small LLM inference server in Python and PyTorch, in the spirit of vLLM. It ru
 
 - `sluice.kvcache.blocks`: the bookkeeping for a paged KV cache. Memory is cut into blocks of 16 token slots, handed out from a free list, and each sequence gets a block table listing its blocks in order, so it takes a new block only when its last one is full and wastes at most one partly filled block. Blocks have reference counts, so sequences that share a prefix can share its blocks. A randomized test runs 3,000 mixed allocate, grow, share and free operations and checks after each one that no block is lost or owned twice.
 
-Attention that reads through block tables, batching and serving are not written yet.
+- `sluice.kvcache.paged`: the paged cache itself. One pair of key and value tensors, cut into blocks, holds every sequence's tokens. Each forward pass takes slots for its new tokens from the block manager, writes keys and values there, and reads the whole sequence back in order through its block table before attending. `model.new_paged_cache(num_blocks).sequence(id)` drops in where the contiguous cache went. Tests check the logits match the contiguous cache exactly for block sizes 1, 4 and 16, and for two sequences decoding in turn whose blocks end up interleaved. Running out of blocks raises `OutOfBlocks` and changes nothing, and a pass that fails halfway is undone at the start of the next one, giving its blocks back.
+
+Batching several sequences in one forward pass, the scheduler and serving are not written yet.
 
 ## Running the tests
 
