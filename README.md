@@ -28,7 +28,9 @@ A small LLM inference server in Python and PyTorch, in the spirit of vLLM. It ru
 
 - `sluice.kvcache.paged`: the paged cache itself. One pair of key and value tensors, cut into blocks, holds every sequence's tokens. Each forward pass takes slots for its new tokens from the block manager, writes keys and values there, and reads the whole sequence back in order through its block table before attending. `model.new_paged_cache(num_blocks).sequence(id)` drops in where the contiguous cache went. Tests check the logits match the contiguous cache exactly for block sizes 1, 4 and 16, and for two sequences decoding in turn whose blocks end up interleaved. Running out of blocks raises `OutOfBlocks` and changes nothing, and a pass that fails halfway is undone at the start of the next one, giving its blocks back.
 
-Batching several sequences in one forward pass, the scheduler and serving are not written yet.
+- `model.forward_batch(tokens, sequences)`: one forward pass over many sequences at different stages, some prefilling whole prompts and some decoding one token. All their new tokens are packed into one run, so the embedding, projections, norms and MLP each do one matrix multiply for the whole batch. Attention pads the sequences to the longest, reads each one's keys and values through its block table, and masks out both the future and the padding. Tests check every sequence's logits match running it alone, for batches of prefills, decodes and a mix of both. If the cache can't hold the batch's new tokens, `OutOfBlocks` leaves every sequence as it was. Fragmentation tests free every other sequence and fit a long one into the scattered holes, and run 30 steps of random arrivals, decodes and departures, checking after each that no block is lost and no sequence holds more than one partly filled block.
+
+The scheduler and serving are not written yet.
 
 ## Running the tests
 
@@ -45,7 +47,7 @@ pytest -q
 
 - [x] 1. Foundations: CI, weight loading, single-sequence forward pass matching `transformers`
 - [x] 2. Generation: contiguous KV cache, greedy decoding, sampling options
-- [ ] 3. Paged KV cache: block manager and block-table attention
+- [x] 3. Paged KV cache: block manager and block-table attention
 - [ ] 4. Continuous batching: scheduler, admission control, preemption
 - [ ] 5. Prefix caching with copy-on-write, chunked prefill
 - [ ] 6. Serving: OpenAI-compatible API, streaming, cancellation, metrics, load generator

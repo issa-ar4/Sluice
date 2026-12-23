@@ -1,5 +1,6 @@
 """Key/value caches that keep attention inputs between decode steps."""
 
+from sluice.kvcache.batch import BatchPlan, plan_batch
 from sluice.kvcache.blocks import (
     BLOCK_SIZE,
     BlockAllocator,
@@ -15,6 +16,7 @@ from sluice.kvcache.protocol import KVCache
 
 __all__ = [
     "BLOCK_SIZE",
+    "BatchPlan",
     "BlockAllocator",
     "BlockManager",
     "BlockTable",
@@ -26,4 +28,5 @@ __all__ = [
     "blocks_for",
     "blocks_that_fit",
     "gather_blocks",
+    "plan_batch",
 ]

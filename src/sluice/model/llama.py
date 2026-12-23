@@ -1,4 +1,4 @@
-"""The full Llama forward pass for one sequence, built from Sluice's own layers."""
+"""The full Llama forward pass, for one sequence or a batch, built from Sluice's own layers."""
 
 from __future__ import annotations
 
@@ -7,10 +7,11 @@ from pathlib import Path
 import torch
 import torch.nn.functional as F
 
+from sluice.kvcache.batch import plan_batch
 from sluice.kvcache.contiguous import ContiguousKVCache
-from sluice.kvcache.paged import PagedKVCache
+from sluice.kvcache.paged import PagedKVCache, PagedSequence
 from sluice.kvcache.protocol import KVCache
-from sluice.model.attention import causal_attention
+from sluice.model.attention import batched_paged_attention, causal_attention
 from sluice.model.config import ModelConfig
 from sluice.model.layers import Rope, embed, mlp, rms_norm
 from sluice.model.weights import LayerWeights, ModelWeights, load_weights
@@ -94,6 +95,61 @@ class Llama:
         return ContiguousKVCache(
             self.cfg, capacity, dtype=self.weights.embed.dtype, device=self.weights.embed.device
         )
+
+    @torch.inference_mode()
+    def forward_batch(
+        self, tokens: list[torch.Tensor], sequences: list[PagedSequence]
+    ) -> list[torch.Tensor]:
+        """Logits for several sequences in one pass, each continuing its paged cache.
+
+        ``tokens[b]`` are sequence ``b``'s new token ids: a whole prompt for a
+        sequence that is prefilling, one token for one that is decoding, or
+        anything between. All sequences share one paged cache. The new tokens
+        are packed into one run, so every layer except attention does one
+        matrix multiply for the whole batch. Returns ``[len(tokens[b]),
+        vocab_size]`` logits per sequence, the same as calling
+        :meth:`forward` on each one alone.
+
+        Raises OutOfBlocks, with every sequence left as it was, if the cache
+        can't hold the new tokens.
+        """
+        if not tokens or len(tokens) != len(sequences):
+            raise ValueError("need one token tensor per sequence, and at least one")
+        if any(t.dim() != 1 or t.numel() == 0 for t in tokens):
+            raise ValueError("every sequence needs a non-empty 1-D tensor of new tokens")
+        cache = sequences[0].cache
+        plan = plan_batch(cache, sequences, [t.numel() for t in tokens])
+        if int(plan.kv_lens.max()) > self.cfg.max_position_embeddings:
+            for seq in sequences:
+                seq._rollback()
+            raise ValueError(f"a sequence would pass {self.cfg.max_position_embeddings} positions")
+        x = embed(torch.cat(tokens), self.weights.embed)
+        cfg = self.cfg
+        for i, w in enumerate(self.weights.layers):
+            h = rms_norm(x, w.attn_norm, cfg.rms_norm_eps)
+            n = h.shape[0]
+            q = F.linear(h, w.wq).view(n, cfg.num_heads, cfg.head_dim)
+            k = F.linear(h, w.wk).view(n, cfg.num_kv_heads, cfg.head_dim)
+            v = F.linear(h, w.wv).view(n, cfg.num_kv_heads, cfg.head_dim)
+            q = self.rope.apply(q, plan.positions)
+            k = self.rope.apply(k, plan.positions)
+            cache.keys[i][plan.slots] = k
+            cache.values[i][plan.slots] = v
+            out = batched_paged_attention(
+                q,
+                cache.keys[i],
+                cache.values[i],
+                plan.block_tables,
+                plan.q_lens,
+                plan.kv_lens,
+                cache.block_size,
+            )
+            x = x + F.linear(out.reshape(n, cfg.num_heads * cfg.head_dim), w.wo)
+            x = x + mlp(rms_norm(x, w.mlp_norm, cfg.rms_norm_eps), w.w_gate, w.w_up, w.w_down)
+        plan.commit()
+        x = rms_norm(x, self.weights.norm, cfg.rms_norm_eps)
+        logits = F.linear(x, self.weights.lm_head)
+        return list(logits.split(plan.new_tokens))
 
     def new_paged_cache(self, num_blocks: int, block_size: int | None = None) -> PagedKVCache:
         """Block storage for many sequences, in the weights' dtype and device."""

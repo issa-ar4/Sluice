@@ -63,3 +63,69 @@ def causal_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch
     weights = torch.softmax(scores, dim=-1)
     out = weights @ vh  # [heads, q_tokens, head_dim]
     return out.transpose(0, 1).to(q.dtype)
+
+
+def batched_paged_attention(
+    q: torch.Tensor,
+    key_store: torch.Tensor,
+    value_store: torch.Tensor,
+    block_tables: torch.Tensor,
+    q_lens: torch.Tensor,
+    kv_lens: torch.Tensor,
+    block_size: int,
+) -> torch.Tensor:
+    """Causal attention for a packed batch of sequences, reading keys through block tables.
+
+    ``q`` is ``[total, heads, head_dim]``: each sequence's new tokens back to
+    back, ``q_lens[b]`` of them for sequence ``b``. ``key_store`` and
+    ``value_store`` are one layer's ``[num_blocks * block_size, kv_heads,
+    head_dim]`` cache, already holding the new tokens, and ``block_tables[b]``
+    lists sequence ``b``'s blocks (padded with any block id). ``kv_lens[b]``
+    is its length including the new tokens, so its new tokens sit at
+    positions ``kv_lens[b] - q_lens[b] ..``. Returns ``[total, heads,
+    head_dim]`` in the same packed order.
+
+    The sequences are padded to the longest one and attended to in one
+    batched matrix multiply, with a mask that hides both the future and the
+    padding. Each sequence's result equals :func:`causal_attention` on its
+    own keys.
+    """
+    batch, width = block_tables.shape
+    total, heads, head_dim = q.shape
+    kv_heads = key_store.shape[1]
+    if heads % kv_heads:
+        raise ValueError(f"{heads} query heads can't share {kv_heads} key/value heads")
+    if int(q_lens.sum()) != total or bool((q_lens > kv_lens).any()):
+        raise ValueError(f"q_lens {q_lens.tolist()} don't fit {total} tokens or kv_lens")
+    if int(kv_lens.max()) > width * block_size:
+        raise ValueError("a sequence is longer than its block table")
+    max_q, max_kv = int(q_lens.max()), int(kv_lens.max())
+
+    # Unpack the queries into [batch, max_q, heads, head_dim].
+    seq_of = torch.repeat_interleave(torch.arange(batch, device=q.device), q_lens)
+    starts = torch.cumsum(q_lens, 0) - q_lens
+    row = torch.arange(total, device=q.device) - starts[seq_of]
+    qp = q.new_zeros(batch, max_q, heads, head_dim)
+    qp[seq_of, row] = q
+
+    # Gather every sequence's keys and values through its block table.
+    def gather(store: torch.Tensor) -> torch.Tensor:
+        blocks = store.view(-1, block_size, kv_heads, head_dim)[block_tables]
+        return blocks.reshape(batch, width * block_size, kv_heads, head_dim)[:, :max_kv]
+
+    group = heads // kv_heads
+    k = expand_kv(gather(key_store).flatten(0, 1), group).view(batch, max_kv, heads, head_dim)
+    v = expand_kv(gather(value_store).flatten(0, 1), group).view(batch, max_kv, heads, head_dim)
+
+    qh, kh, vh = (t.transpose(1, 2).float() for t in (qp, k, v))  # [batch, heads, len, dim]
+    scores = qh @ kh.transpose(2, 3) / math.sqrt(head_dim)  # [batch, heads, max_q, max_kv]
+    i = torch.arange(max_q, device=q.device).view(1, max_q, 1)
+    j = torch.arange(max_kv, device=q.device).view(1, 1, max_kv)
+    query_pos = (kv_lens - q_lens).view(batch, 1, 1) + i
+    visible = (j <= query_pos) & (j < kv_lens.view(batch, 1, 1))
+    # Padding query rows would see nothing and softmax to NaN; let them see
+    # key 0. Their outputs are thrown away below.
+    visible = visible | ((i >= q_lens.view(batch, 1, 1)) & (j == 0))
+    scores = scores.masked_fill(~visible.unsqueeze(1), float("-inf"))
+    out = torch.softmax(scores, dim=-1) @ vh  # [batch, heads, max_q, head_dim]
+    return out.transpose(1, 2)[seq_of, row].to(q.dtype)

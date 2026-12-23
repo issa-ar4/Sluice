@@ -111,13 +111,7 @@ class PagedSequence:
         """
         n = k.shape[0]
         if layer == 0 or self._slots is None:
-            self._rollback()
-            if self.length + n > self.capacity:
-                raise ValueError(f"sequence would be {self.length + n} tokens, max {self.capacity}")
-            slots = self.cache.manager.append(self.seq_id, n)
-            device = self.cache.keys.device
-            self._slots = torch.tensor(slots, dtype=torch.long, device=device)
-            self._blocks = torch.tensor(self.table.blocks, dtype=torch.long, device=device)
+            self.reserve(n)
         elif self._slots.numel() != n:
             raise ValueError(f"layer {layer} wrote {n} tokens, layer 0 wrote {self._slots.numel()}")
         keys, values = self.cache.keys[layer], self.cache.values[layer]
@@ -128,6 +122,20 @@ class PagedSequence:
             gather_blocks(keys, self._blocks, total, size),
             gather_blocks(values, self._blocks, total, size),
         )
+
+    def reserve(self, n: int) -> None:
+        """Take slots for the next ``n`` tokens, undoing any pass that never advanced.
+
+        Raises OutOfBlocks, with nothing changed, if there aren't enough free
+        blocks.
+        """
+        self._rollback()
+        if self.length + n > self.capacity:
+            raise ValueError(f"sequence would be {self.length + n} tokens, max {self.capacity}")
+        slots = self.cache.manager.append(self.seq_id, n)
+        device = self.cache.keys.device
+        self._slots = torch.tensor(slots, dtype=torch.long, device=device)
+        self._blocks = torch.tensor(self.table.blocks, dtype=torch.long, device=device)
 
     def advance(self, new_tokens: int) -> None:
         """Count the tokens the last pass wrote as stored."""
