@@ -1,0 +1,248 @@
+"""The scheduler: three queues and the rules for moving sequences between them.
+
+Every step the engine asks the scheduler which sequences to run and how many
+tokens each brings. A running sequence brings one token (decode). A newly
+admitted one brings its whole prompt (prefill), or, if it was preempted
+earlier, its prompt plus everything it had generated, since its KV cache was
+thrown away and must be recomputed.
+
+The order of decisions in a step:
+
+1. Running sequences decode first, oldest first; they already hold memory
+   and the users behind them are waiting on the next token. A sequence whose
+   next token would need a block the cache doesn't have sits this step out.
+   (Choosing which sequences to preempt when that happens, and recomputing
+   their cache later, comes with the engine loop.)
+2. If every running sequence got its decode, new work is admitted,
+   preempted sequences before waiting ones, each queue first come first
+   served. Admission stops at the first sequence that doesn't fit, so a long
+   prompt at the head of the queue isn't overtaken forever by short ones
+   behind it.
+
+A sequence fits if the batch has a slot (``max_num_seqs``), the step's token
+budget covers its prefill (``max_num_batched_tokens``), and its blocks fit in
+the free memory while leaving ``watermark_blocks`` spare, so the sequences
+already running can keep growing for a while without being preempted. A
+request that could never fit, even into an empty cache, is rejected instead
+of waiting forever.
+
+The scheduler only decides. It checks free blocks but doesn't take them: the
+forward pass takes them when it writes the tokens, which it can always do
+because the scheduler left room.
+"""
+
+from __future__ import annotations
+
+import enum
+import itertools
+from collections import deque
+from dataclasses import dataclass, field
+
+from sluice.kvcache.blocks import blocks_for
+from sluice.kvcache.paged import PagedKVCache
+
+
+class SeqStatus(enum.Enum):
+    WAITING = "waiting"
+    RUNNING = "running"
+    PREEMPTED = "preempted"
+    FINISHED = "finished"
+
+
+@dataclass
+class Sequence:
+    """One request's progress. ``seq_id`` names its slot in the paged cache."""
+
+    seq_id: int
+    prompt: list[int]
+    max_tokens: int
+    output: list[int] = field(default_factory=list)
+    status: SeqStatus = SeqStatus.WAITING
+    finish_reason: str | None = None
+    arrival: int = 0  # admission order breaks ties; set by the scheduler
+    preemptions: int = 0
+
+    @property
+    def tokens(self) -> list[int]:
+        """Everything the model has to have seen: the prompt and the output so far."""
+        return self.prompt + self.output
+
+    @property
+    def done(self) -> bool:
+        return self.status is SeqStatus.FINISHED
+
+
+@dataclass(frozen=True)
+class SchedulerConfig:
+    max_num_seqs: int = 64  # sequences in one batch
+    max_num_batched_tokens: int = 2048  # tokens in one forward pass
+    watermark_blocks: int = 1  # free blocks to leave when admitting
+    max_model_len: int | None = None  # longest sequence allowed; None means no limit
+
+    def __post_init__(self) -> None:
+        if self.max_num_seqs <= 0 or self.watermark_blocks < 0:
+            raise ValueError(f"bad scheduler settings: {self}")
+        if self.max_num_batched_tokens < self.max_num_seqs:
+            # Otherwise a full batch of decodes wouldn't fit in one step.
+            raise ValueError("max_num_batched_tokens must be at least max_num_seqs")
+
+
+@dataclass(frozen=True)
+class Scheduled:
+    seq: Sequence
+    num_tokens: int  # new tokens this step: the tokens to prefill, or 1 to decode
+    prefill: bool
+
+
+@dataclass
+class SchedulerOutput:
+    scheduled: list[Scheduled] = field(default_factory=list)
+    stalled: list[Sequence] = field(default_factory=list)  # running, skipped for lack of memory
+    rejected: list[Sequence] = field(default_factory=list)
+
+    @property
+    def num_tokens(self) -> int:
+        return sum(s.num_tokens for s in self.scheduled)
+
+    @property
+    def empty(self) -> bool:
+        return not self.scheduled
+
+
+class Scheduler:
+    def __init__(self, cache: PagedKVCache, config: SchedulerConfig = SchedulerConfig()) -> None:
+        self.cache = cache
+        self.config = config
+        self.waiting: deque[Sequence] = deque()
+        self.running: list[Sequence] = []  # in admission order, oldest first
+        self.preempted: list[Sequence] = []  # oldest arrival first
+        self._arrivals = itertools.count()
+
+    # Queue bookkeeping -------------------------------------------------
+
+    def add(self, seq: Sequence) -> None:
+        """Queue a new request behind everything already waiting."""
+        if seq.status is not SeqStatus.WAITING or seq.seq_id in self._ids():
+            raise ValueError(f"sequence {seq.seq_id} is already scheduled or not new")
+        if seq.max_tokens <= 0 or not seq.prompt:
+            raise ValueError("a request needs a prompt and room for at least one token")
+        seq.arrival = next(self._arrivals)
+        self.waiting.append(seq)
+
+    def finish(self, seq: Sequence, reason: str) -> None:
+        """Take a sequence out of whatever queue holds it and free its blocks."""
+        if seq.done:
+            return
+        if seq in self.running:
+            self.running.remove(seq)
+        elif seq in self.preempted:
+            self.preempted.remove(seq)
+        elif seq in self.waiting:
+            self.waiting.remove(seq)
+        self._release(seq)
+        seq.status, seq.finish_reason = SeqStatus.FINISHED, reason
+
+    def has_work(self) -> bool:
+        return bool(self.waiting or self.running or self.preempted)
+
+    def _ids(self) -> set[int]:
+        return {s.seq_id for s in itertools.chain(self.waiting, self.running, self.preempted)}
+
+    def _release(self, seq: Sequence) -> None:
+        if seq.seq_id in self.cache:
+            self.cache.free(seq.seq_id)
+
+    # Capacity ----------------------------------------------------------
+
+    @property
+    def _block_size(self) -> int:
+        return self.cache.block_size
+
+    def _new_blocks(self, seq: Sequence, n: int) -> int:
+        """Blocks a sequence needs to take ``n`` more tokens."""
+        table = self.cache.manager.tables.get(seq.seq_id)
+        if table is None:
+            return blocks_for(n, self._block_size)
+        return table.blocks_needed(n)
+
+    def _can_ever_fit(self, seq: Sequence) -> str | None:
+        """Why a sequence could never run, or None if it could."""
+        need = len(seq.tokens)
+        limit = self.config.max_model_len
+        if limit is not None and len(seq.prompt) + seq.max_tokens > limit:
+            return "too_long"
+        if need > self.config.max_num_batched_tokens:
+            return "prompt_over_budget"
+        usable = self.cache.manager.allocator.num_blocks - self.config.watermark_blocks
+        if blocks_for(need + 1, self._block_size) > usable:
+            return "over_memory"
+        return None
+
+    # The step ----------------------------------------------------------
+
+    def schedule(self) -> SchedulerOutput:
+        out = SchedulerOutput()
+        free = self.cache.num_free_blocks
+        budget = self.config.max_num_batched_tokens
+
+        # 1. Decodes, oldest first, as long as their blocks fit.
+        for seq in self.running:
+            need = self._new_blocks(seq, 1)
+            if need > free:
+                out.stalled.append(seq)
+                continue
+            out.scheduled.append(Scheduled(seq, 1, prefill=False))
+            free -= need
+            budget -= 1
+        if out.stalled:
+            return out
+
+        # 2. Admission: preempted first, then waiting, in arrival order.
+        for queue in (self.preempted, self.waiting):
+            while queue:
+                seq = queue[0]
+                reason = self._can_ever_fit(seq)
+                if reason is not None:
+                    self._pop(queue)
+                    self._release(seq)
+                    seq.status, seq.finish_reason = SeqStatus.FINISHED, reason
+                    out.rejected.append(seq)
+                    continue
+                n = len(seq.tokens)
+                blocks = blocks_for(n, self._block_size)
+                fits = (
+                    len(out.scheduled) < self.config.max_num_seqs
+                    and n <= budget
+                    and blocks + self.config.watermark_blocks <= free
+                )
+                if not fits:
+                    return out  # first come, first served: nobody overtakes the head
+                self._pop(queue)
+                seq.status = SeqStatus.RUNNING
+                self.running.append(seq)
+                out.scheduled.append(Scheduled(seq, n, prefill=True))
+                free -= blocks
+                budget -= n
+        return out
+
+    def _pop(self, queue: deque[Sequence] | list[Sequence]) -> None:
+        if isinstance(queue, deque):
+            queue.popleft()
+        else:
+            queue.pop(0)
+
+    def preempt(self, seq: Sequence) -> None:
+        """Stop a running sequence and throw away its cache. It waits in the
+        preempted queue, ahead of new requests, and when admitted again it
+        prefills its prompt and its output so far, recomputing the cache.
+        Recomputing costs one prefill; the alternative, copying the blocks to
+        CPU memory and back, costs transfers and CPU memory that a recompute
+        doesn't."""
+        if seq.status is not SeqStatus.RUNNING:
+            raise ValueError(f"sequence {seq.seq_id} is not running")
+        self.running.remove(seq)
+        self._release(seq)
+        seq.status = SeqStatus.PREEMPTED
+        seq.preemptions += 1
+        self.preempted.append(seq)
+        self.preempted.sort(key=lambda s: s.arrival)

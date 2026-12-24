@@ -65,10 +65,15 @@ class PagedKVCache:
 
     def free(self, seq_id: int) -> None:
         """Give a finished sequence's blocks back."""
-        seq = self._sequences.pop(seq_id)
+        seq = self._sequences.pop(seq_id, None)
         if seq_id in self.manager.tables:
             self.manager.free(seq_id)
-        seq.length = 0
+        if seq is not None:
+            seq.length = 0
+
+    def __contains__(self, seq_id: int) -> bool:
+        """Whether ``seq_id`` holds a cache view or any blocks."""
+        return seq_id in self._sequences or seq_id in self.manager.tables
 
     @property
     def num_free_blocks(self) -> int:
