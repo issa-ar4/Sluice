@@ -82,7 +82,7 @@ def test_a_long_prompt_at_the_head_is_not_overtaken():
 
 def test_requests_that_could_never_run_are_rejected():
     s = make(8, max_num_seqs=8, watermark_blocks=1, max_num_batched_tokens=40, max_model_len=64)
-    s.add(seq(0, 30, max_tokens=40))  # 70 tokens is over max_model_len
+    s.add(seq(0, 70, max_tokens=1))  # a prompt over max_model_len
     s.add(seq(1, 50, max_tokens=1))  # prompt over the step's token budget
     s.add(seq(2, 30, max_tokens=8))  # 8 blocks with its first output, 7 usable
     s.add(seq(3, 4))
@@ -93,17 +93,34 @@ def test_requests_that_could_never_run_are_rejected():
     assert [i.seq.seq_id for i in out.scheduled] == [3]
 
 
-def test_running_sequences_decode_before_anyone_is_admitted():
-    s = make(3, watermark_blocks=0, max_num_batched_tokens=100)
+def test_out_of_memory_preempts_the_newest_and_admits_nobody():
+    s = make(3, watermark_blocks=0, max_num_batched_tokens=100, max_num_seqs=8)
     s.add(seq(0, 4))  # fills its only block exactly
     s.add(seq(1, 4))
-    assert [x[0] for x in run_step(s)] == [0, 1]
     s.add(seq(2, 4))
-    # Each decode needs a new block; one is free, so the older one gets it.
+    assert [x[0] for x in run_step(s)] == [0, 1, 2]
+    s.add(seq(3, 4))
+    # Every decode needs a new block and none is free: the oldest keeps
+    # going, the newest two give theirs back, and the new request waits.
     out = s.schedule()
     assert [i.seq.seq_id for i in out.scheduled] == [0]
-    assert [q.seq_id for q in out.stalled] == [1]
-    assert [q.seq_id for q in s.waiting] == [2]  # nobody admitted past a stall
+    assert [q.seq_id for q in out.preempted] == [2, 1]
+    assert [q.seq_id for q in s.running] == [0]
+    assert [q.seq_id for q in s.preempted] == [1, 2]
+    assert [q.seq_id for q in s.waiting] == [3]
+    assert s.cache.num_free_blocks == 2
+
+
+def test_a_lone_sequence_out_of_room_preempts_itself():
+    s = make(2, watermark_blocks=0, max_num_batched_tokens=100)
+    s.add(seq(0, 4))
+    s.add(seq(1, 4))
+    run_step(s)
+    s.preempt(s.running[1])  # leaves sequence 0 alone with one free block
+    s.cache.manager.append(99, 4)  # someone else takes the free block
+    out = s.schedule()
+    assert [q.seq_id for q in out.preempted] == [0] and not out.scheduled
+    s.cache.manager.free(99)
 
 
 def test_preempted_sequences_come_back_first_and_recompute():
@@ -156,17 +173,17 @@ def test_random_load_never_overcommits_and_drains(seed):
     """Many requests of mixed lengths arriving over time. Every block the
     scheduler promised must be there when the engine takes it, the queues
     never share a sequence, and once the load stops everything finishes and
-    every block comes back. When decodes stall this test preempts the newest
-    running sequence, standing in for the engine loop."""
+    every block comes back, preempting whenever decodes run out of room."""
     rng = random.Random(seed)
     s = make(24, max_num_seqs=6, max_num_batched_tokens=48, watermark_blocks=1)
-    next_id, done = 0, []
+    next_id, done, preemptions = 0, [], 0
     for step in range(2000):
         if step < 300 and rng.random() < 0.5:
             s.add(seq(next_id, rng.randint(1, 30), max_tokens=rng.randint(1, 25)))
             next_id += 1
         out = s.schedule()
         done += out.rejected
+        preemptions += len(out.preempted)
         assert out.num_tokens <= 48 and len(out.scheduled) <= 6
         for item in out.scheduled:
             need = s.cache.manager.tables.get(item.seq.seq_id)
@@ -178,13 +195,12 @@ def test_random_load_never_overcommits_and_drains(seed):
             if len(item.seq.output) >= item.seq.max_tokens:
                 s.finish(item.seq, "length")
                 done.append(item.seq)
-        if out.stalled:
-            s.preempt(s.running[-1])
         ids = [q.seq_id for q in [*s.waiting, *s.running, *s.preempted]]
         assert len(ids) == len(set(ids))
         if step > 300 and not s.has_work():
             break
     assert not s.has_work()
+    assert preemptions > 0  # the load is heavy enough to need them
     assert len(done) == next_id
     assert s.cache.num_free_blocks == 24
     assert all(q.finish_reason in ("length", "over_memory", "prompt_over_budget") for q in done)

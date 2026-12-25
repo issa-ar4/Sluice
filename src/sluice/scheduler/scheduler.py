@@ -9,11 +9,13 @@ thrown away and must be recomputed.
 The order of decisions in a step:
 
 1. Running sequences decode first, oldest first; they already hold memory
-   and the users behind them are waiting on the next token. A sequence whose
-   next token would need a block the cache doesn't have sits this step out.
-   (Choosing which sequences to preempt when that happens, and recomputing
-   their cache later, comes with the engine loop.)
-2. If every running sequence got its decode, new work is admitted,
+   and the users behind them are waiting on the next token. When the next
+   token of one would need a block the cache doesn't have, the most recently
+   admitted running sequence is preempted, giving its blocks back, and so on
+   until the token fits. If the sequence that needs the block is itself the
+   newest, it is the one preempted. Preempting the newest costs the least
+   work to redo and never starves the oldest requests.
+2. If nobody was preempted this step, new work is admitted,
    preempted sequences before waiting ones, each queue first come first
    served. Admission stops at the first sequence that doesn't fit, so a long
    prompt at the head of the queue isn't overtaken forever by short ones
@@ -77,7 +79,7 @@ class SchedulerConfig:
     max_num_seqs: int = 64  # sequences in one batch
     max_num_batched_tokens: int = 2048  # tokens in one forward pass
     watermark_blocks: int = 1  # free blocks to leave when admitting
-    max_model_len: int | None = None  # longest sequence allowed; None means no limit
+    max_model_len: int | None = None  # longest prompt allowed; None means no limit
 
     def __post_init__(self) -> None:
         if self.max_num_seqs <= 0 or self.watermark_blocks < 0:
@@ -97,7 +99,7 @@ class Scheduled:
 @dataclass
 class SchedulerOutput:
     scheduled: list[Scheduled] = field(default_factory=list)
-    stalled: list[Sequence] = field(default_factory=list)  # running, skipped for lack of memory
+    preempted: list[Sequence] = field(default_factory=list)  # gave their blocks back this step
     rejected: list[Sequence] = field(default_factory=list)
 
     @property
@@ -165,11 +167,21 @@ class Scheduler:
             return blocks_for(n, self._block_size)
         return table.blocks_needed(n)
 
+    def _held_alone(self, seq: Sequence) -> int:
+        """Blocks that freeing ``seq`` gives back: those no other sequence shares."""
+        table = self.cache.manager.tables.get(seq.seq_id)
+        if table is None:
+            return 0
+        allocator = self.cache.manager.allocator
+        return sum(1 for b in table.blocks if allocator.refcount(b) == 1)
+
     def _can_ever_fit(self, seq: Sequence) -> str | None:
         """Why a sequence could never run, or None if it could."""
         need = len(seq.tokens)
         limit = self.config.max_model_len
-        if limit is not None and len(seq.prompt) + seq.max_tokens > limit:
+        # A prompt longer than the model allows can't run at all. One that
+        # fits runs; generation stops at the last position, as it does alone.
+        if limit is not None and len(seq.prompt) > limit:
             return "too_long"
         if need > self.config.max_num_batched_tokens:
             return "prompt_over_budget"
@@ -185,16 +197,25 @@ class Scheduler:
         free = self.cache.num_free_blocks
         budget = self.config.max_num_batched_tokens
 
-        # 1. Decodes, oldest first, as long as their blocks fit.
-        for seq in self.running:
+        # 1. Decodes, oldest first, preempting the newest when memory runs out.
+        i = 0
+        while i < len(self.running):
+            seq = self.running[i]
             need = self._new_blocks(seq, 1)
+            while need > free and self.running[-1] is not seq:
+                victim = self.running[-1]
+                free += self._held_alone(victim)
+                self.preempt(victim)
+                out.preempted.append(victim)
             if need > free:
-                out.stalled.append(seq)
-                continue
+                self.preempt(seq)  # the newest, and still no room
+                out.preempted.append(seq)
+                continue  # running shifted down; i now names the next one
             out.scheduled.append(Scheduled(seq, 1, prefill=False))
             free -= need
             budget -= 1
-        if out.stalled:
+            i += 1
+        if out.preempted:
             return out
 
         # 2. Admission: preempted first, then waiting, in arrival order.

@@ -15,7 +15,7 @@ Milestones from docs/SPEC.md split into 26 steps, each sized for one run. A run 
 - [x] Step 9 · M3 · Attention that reads through block tables; output matches the contiguous cache
 - [x] Step 10 · M3 · Batched forward over sequences of different lengths; fragmentation tests
 - [x] Step 11 · M4 · Scheduler queues (waiting, running, preempted) with admission control
-- [ ] Step 12 · M4 · Preemption by recompute and the engine step loop
+- [x] Step 12 · M4 · Preemption by recompute and the engine step loop
 - [ ] Step 13 · M4 · Many concurrent mixed-length request tests; static-batching baseline
 - [ ] Step 14 · M5 · Prefix caching with copy-on-write
 - [ ] Step 15 · M5 · Chunked prefill
