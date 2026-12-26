@@ -42,6 +42,9 @@ class EngineConfig:
     max_num_seqs: int = 16
     max_num_batched_tokens: int = 2048
     watermark_blocks: int = 1
+    # Run batches start to end instead of admitting requests as others
+    # finish: the static-batching baseline.
+    static_batching: bool = False
 
 
 @dataclass
@@ -95,6 +98,7 @@ class Engine:
                 max_num_batched_tokens=config.max_num_batched_tokens,
                 watermark_blocks=config.watermark_blocks,
                 max_model_len=model.cfg.max_position_embeddings,
+                admit_only_when_idle=config.static_batching,
             ),
         )
         self.eos_token_id = eos_token_id

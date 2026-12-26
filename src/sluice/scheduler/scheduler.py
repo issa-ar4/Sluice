@@ -80,6 +80,10 @@ class SchedulerConfig:
     max_num_batched_tokens: int = 2048  # tokens in one forward pass
     watermark_blocks: int = 1  # free blocks to leave when admitting
     max_model_len: int | None = None  # longest prompt allowed; None means no limit
+    # Static batching: admit new requests only once every running one has
+    # finished, so a batch runs start to end together. The baseline that
+    # continuous batching is measured against.
+    admit_only_when_idle: bool = False
 
     def __post_init__(self) -> None:
         if self.max_num_seqs <= 0 or self.watermark_blocks < 0:
@@ -216,6 +220,9 @@ class Scheduler:
             budget -= 1
             i += 1
         if out.preempted:
+            return out
+
+        if self.config.admit_only_when_idle and self.running:
             return out
 
         # 2. Admission: preempted first, then waiting, in arrival order.

@@ -41,6 +41,14 @@ engine = Engine(model, EngineConfig(num_blocks=512), eos_token_id=2)
 results = engine.generate([prompt_a, prompt_b, prompt_c], SamplingParams(max_tokens=64))
 ```
 
+- Static batching and the comparison: `EngineConfig(static_batching=True)` turns the engine into the classic baseline, where a batch runs start to finish and new requests wait for the whole batch to end. `serve()` runs timed requests through either and records when every token came out, in the same form as the naive one-at-a-time server. Tests send 40 concurrent requests with mixed prompt and answer lengths through a cache tight enough to force preemptions and check that every one matches generating it alone. On a 60-request mixed workload, counted in engine steps so the result is exact, continuous batching finishes in 136 steps against static batching's 324, with batches 6.2 full on average against 2.6. `bench/compare_batching.py` runs all three strategies on the same requests and checks they produce the same tokens:
+
+```sh
+python bench/compare_batching.py
+```
+
+On the tiny test model on CPU, with 100 requests sent at once, continuous batching produced 6,152 tokens per second against static batching's 4,658 and the naive server's 2,050, and halved the median time to first token compared with static batching (79 ms against 158 ms). Time between tokens is longer with batching, because each step does more work. These CPU numbers measure scheduling, not a real model's speed; the GPU benchmarks come at the end. See [bench/RESULTS.md](bench/RESULTS.md).
+
 ## Running the tests
 
 Requires Python 3.12. Tests run on CPU and use tiny random checkpoints, so they never download a model. `transformers` is installed with the dev extras as the reference to compare against.
@@ -57,7 +65,7 @@ pytest -q
 - [x] 1. Foundations: CI, weight loading, single-sequence forward pass matching `transformers`
 - [x] 2. Generation: contiguous KV cache, greedy decoding, sampling options
 - [x] 3. Paged KV cache: block manager and block-table attention
-- [ ] 4. Continuous batching: scheduler, admission control, preemption
+- [x] 4. Continuous batching: scheduler, admission control, preemption
 - [ ] 5. Prefix caching with copy-on-write, chunked prefill
 - [ ] 6. Serving: OpenAI-compatible API, streaming, cancellation, metrics, load generator
 - [ ] 7. Optimizations: int8 weight-only quantization (speculative decoding optional)
