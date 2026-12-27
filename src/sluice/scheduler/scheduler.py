@@ -176,7 +176,8 @@ class Scheduler:
         table = self.cache.manager.tables.get(seq.seq_id)
         if table is None:
             return blocks_for(n, self._block_size)
-        return table.blocks_needed(n)
+        # Counting the private copy a shared, partly filled last block needs.
+        return table.blocks_needed(n, self.cache.manager.allocator)
 
     def _held_alone(self, seq: Sequence) -> int:
         """Blocks that freeing ``seq`` gives back: those no other sequence shares."""

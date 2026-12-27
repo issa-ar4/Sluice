@@ -202,3 +202,16 @@ def test_benchmark_script_runs(tmp_path):
         ["--requests", "10", "--max-seqs", "4", "--record", "Smoke", "--results", str(results)]
     )
     assert "| off |" in out and "| on |" in out and "## Smoke" in results.read_text()
+
+
+def test_scheduler_counts_the_copy_a_shared_tail_needs(model):
+    from sluice.scheduler import Scheduler
+    from sluice.scheduler import Sequence as SchedSeq
+
+    cache = model.new_paged_cache(8, block_size=4)
+    sched = Scheduler(cache)
+    seq = SchedSeq(1, [5, 9, 30, 7, 11, 3], 4)
+    model.forward_batch([torch.tensor(seq.prompt)], [cache.sequence(1)])
+    assert sched._new_blocks(seq, 1) == 0  # room left in its half-full block
+    cache.manager.fork(1, 2)
+    assert sched._new_blocks(seq, 1) == 1  # now that block is shared and must be copied
