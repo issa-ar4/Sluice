@@ -31,6 +31,12 @@ of waiting forever.
 The scheduler only decides. It checks free blocks but doesn't take them: the
 forward pass takes them when it writes the tokens, which it can always do
 because the scheduler left room.
+
+The one exception is prefix caching. When it admits a sequence whose prompt
+starts with blocks already in the cache, it attaches those blocks to the
+sequence there and then, and schedules only the tokens after them. The
+blocks a hit needs are the ones it doesn't find, plus any found block that
+was waiting to be evicted, since taking it back uses up a free block.
 """
 
 from __future__ import annotations
@@ -98,6 +104,7 @@ class Scheduled:
     seq: Sequence
     num_tokens: int  # new tokens this step: the tokens to prefill, or 1 to decode
     prefill: bool
+    cached: int = 0  # prompt tokens found in the prefix cache, not fed again
 
 
 @dataclass
@@ -236,8 +243,13 @@ class Scheduler:
                     seq.status, seq.finish_reason = SeqStatus.FINISHED, reason
                     out.rejected.append(seq)
                     continue
-                n = len(seq.tokens)
-                blocks = blocks_for(n, self._block_size)
+                tokens = seq.tokens
+                hit = self.cache.cached_prefix(tokens)
+                allocator = self.cache.manager.allocator
+                cached = len(hit) * self._block_size
+                n = len(tokens) - cached
+                blocks = blocks_for(len(tokens), self._block_size) - len(hit)
+                blocks += sum(1 for b in hit if allocator.refcount(b) == 0)
                 fits = (
                     len(out.scheduled) < self.config.max_num_seqs
                     and n <= budget
@@ -246,9 +258,11 @@ class Scheduler:
                 if not fits:
                     return out  # first come, first served: nobody overtakes the head
                 self._pop(queue)
+                if hit:
+                    self.cache.attach_prefix(seq.seq_id, tokens, hit)
                 seq.status = SeqStatus.RUNNING
                 self.running.append(seq)
-                out.scheduled.append(Scheduled(seq, n, prefill=True))
+                out.scheduled.append(Scheduled(seq, n, prefill=True, cached=cached))
                 free -= blocks
                 budget -= n
         return out

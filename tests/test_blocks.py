@@ -116,10 +116,16 @@ def test_fork_shares_blocks_until_both_let_go():
     child = parent.fork(a)
     assert child.blocks == parent.blocks and child.num_tokens == 6
     assert all(a.refcount(b) == 2 for b in parent.blocks)
-    child.append(4, a)  # the child grows into a block of its own
-    assert child.blocks[:2] == parent.blocks and len(child.blocks) == 3
+    # Block 1 is half full and shared, so the child's next tokens can't go
+    # into it: the child copies it (copy-on-write) and then grows.
+    assert parent.blocks_needed(4, a) == 2  # its own copy of block 1, then one more
+    slots, copies = child.append_cow(4, a)
+    assert copies == [(1, 2)]
+    assert child.blocks == [0, 2, 3] and parent.blocks == [0, 1]
+    assert [a.refcount(b) for b in range(4)] == [2, 1, 1, 1]
+    assert slots == [2 * 4 + 2, 2 * 4 + 3, 3 * 4, 3 * 4 + 1]
     parent.free(a)
-    assert a.num_used == 3  # the child still holds the shared ones
+    assert a.num_used == 3  # the child still holds block 0 and its own two
     child.free(a)
     assert a.num_free == 4
 

@@ -41,7 +41,10 @@ class BatchPlan:
 
 
 def plan_batch(
-    cache: PagedKVCache, sequences: Sequence[PagedSequence], new_tokens: Sequence[int]
+    cache: PagedKVCache,
+    sequences: Sequence[PagedSequence],
+    new_tokens: Sequence[int],
+    token_ids: Sequence[list[int]] | None = None,
 ) -> BatchPlan:
     """Take slots for every sequence's new tokens and describe the pass.
 
@@ -59,10 +62,10 @@ def plan_batch(
     slots, positions, tables = [], [], []
     done: list[PagedSequence] = []
     try:
-        for seq, n in zip(sequences, new_tokens, strict=True):
+        for i, (seq, n) in enumerate(zip(sequences, new_tokens, strict=True)):
             if seq.cache is not cache:
                 raise ValueError(f"sequence {seq.seq_id} belongs to another cache")
-            seq.reserve(n)
+            seq.reserve(n, None if token_ids is None else token_ids[i])
             done.append(seq)
             slots.append(seq._slots)
             positions.append(torch.arange(seq.length, seq.length + n, device=device))

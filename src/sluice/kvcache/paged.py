@@ -48,10 +48,11 @@ class PagedKVCache:
         block_size: int = BLOCK_SIZE,
         dtype: torch.dtype = torch.float32,
         device: torch.device | str = "cpu",
+        prefix_caching: bool = False,
     ) -> None:
         self.cfg = cfg
         self.block_size = block_size
-        self.manager = BlockManager(num_blocks, block_size)
+        self.manager = BlockManager(num_blocks, block_size, prefix_caching)
         shape = (cfg.num_layers, num_blocks * block_size, cfg.num_kv_heads, cfg.head_dim)
         self.keys = torch.zeros(shape, dtype=dtype, device=device)
         self.values = torch.zeros(shape, dtype=dtype, device=device)
@@ -70,6 +71,27 @@ class PagedKVCache:
             self.manager.free(seq_id)
         if seq is not None:
             seq.length = 0
+
+    def cached_prefix(self, tokens: list[int]) -> list[int]:
+        """Cached blocks that hold the start of ``tokens``; see
+        :meth:`BlockManager.cached_prefix`."""
+        return self.manager.cached_prefix(tokens)
+
+    def attach_prefix(self, seq_id: int, tokens: list[int], blocks: list[int]) -> int:
+        """Start ``seq_id`` on cached blocks, so its first forward pass only
+        needs the tokens after them. Returns how many tokens they cover."""
+        if seq_id in self:
+            raise ValueError(f"sequence {seq_id} already has a cache")
+        cached = self.manager.attach_prefix(seq_id, tokens, blocks)
+        self.sequence(seq_id).length = cached
+        return cached
+
+    def copy_blocks(self, copies: list[tuple[int, int]]) -> None:
+        """Copy every layer's keys and values from one block to another."""
+        size = self.block_size
+        for src, dst in copies:
+            for store in (self.keys, self.values):
+                store[:, dst * size : (dst + 1) * size] = store[:, src * size : (src + 1) * size]
 
     def __contains__(self, seq_id: int) -> bool:
         """Whether ``seq_id`` holds a cache view or any blocks."""
@@ -128,16 +150,19 @@ class PagedSequence:
             gather_blocks(values, self._blocks, total, size),
         )
 
-    def reserve(self, n: int) -> None:
+    def reserve(self, n: int, tokens: list[int] | None = None) -> None:
         """Take slots for the next ``n`` tokens, undoing any pass that never advanced.
 
-        Raises OutOfBlocks, with nothing changed, if there aren't enough free
-        blocks.
+        ``tokens`` are their ids, which prefix caching needs; without them
+        this sequence's blocks are never cached. A shared, partly filled last
+        block is copied first (copy-on-write). Raises OutOfBlocks, with
+        nothing changed, if there aren't enough free blocks.
         """
         self._rollback()
         if self.length + n > self.capacity:
             raise ValueError(f"sequence would be {self.length + n} tokens, max {self.capacity}")
-        slots = self.cache.manager.append(self.seq_id, n)
+        slots, copies = self.cache.manager.append_cow(self.seq_id, n, tokens)
+        self.cache.copy_blocks(copies)
         device = self.cache.keys.device
         self._slots = torch.tensor(slots, dtype=torch.long, device=device)
         self._blocks = torch.tensor(self.table.blocks, dtype=torch.long, device=device)
@@ -149,10 +174,11 @@ class PagedSequence:
             raise ValueError(f"can't advance by {new_tokens}; the last pass wrote {pending}")
         self.length += new_tokens
         self._slots = self._blocks = None
+        self.cache.manager.commit(self.seq_id, self.length)
 
     def _rollback(self) -> None:
         """Undo a pass that wrote but never advanced."""
         table = self.table
         if table is not None and table.num_tokens > self.length:
-            table.truncate(self.length, self.cache.manager.allocator)
+            self.cache.manager.truncate(self.seq_id, self.length)
         self._slots = self._blocks = None

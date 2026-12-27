@@ -118,7 +118,9 @@ class Llama:
         if any(t.dim() != 1 or t.numel() == 0 for t in tokens):
             raise ValueError("every sequence needs a non-empty 1-D tensor of new tokens")
         cache = sequences[0].cache
-        plan = plan_batch(cache, sequences, [t.numel() for t in tokens])
+        plan = plan_batch(
+            cache, sequences, [t.numel() for t in tokens], [t.tolist() for t in tokens]
+        )
         if int(plan.kv_lens.max()) > self.cfg.max_position_embeddings:
             for seq in sequences:
                 seq._rollback()
@@ -151,7 +153,9 @@ class Llama:
         logits = F.linear(x, self.weights.lm_head)
         return list(logits.split(plan.new_tokens))
 
-    def new_paged_cache(self, num_blocks: int, block_size: int | None = None) -> PagedKVCache:
+    def new_paged_cache(
+        self, num_blocks: int, block_size: int | None = None, prefix_caching: bool = False
+    ) -> PagedKVCache:
         """Block storage for many sequences, in the weights' dtype and device."""
         kwargs = {} if block_size is None else {"block_size": block_size}
         return PagedKVCache(
@@ -159,6 +163,7 @@ class Llama:
             num_blocks,
             dtype=self.weights.embed.dtype,
             device=self.weights.embed.device,
+            prefix_caching=prefix_caching,
             **kwargs,
         )
 

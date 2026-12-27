@@ -42,6 +42,9 @@ class EngineConfig:
     max_num_seqs: int = 16
     max_num_batched_tokens: int = 2048
     watermark_blocks: int = 1
+    # Share cached blocks between prompts that start the same way, and skip
+    # their prefill.
+    prefix_caching: bool = True
     # Run batches start to end instead of admitting requests as others
     # finish: the static-batching baseline.
     static_batching: bool = False
@@ -75,6 +78,7 @@ class EngineStats:
     prefill_tokens: int = 0
     decode_tokens: int = 0
     recomputed_tokens: int = 0  # prefill tokens spent rebuilding preempted caches
+    cached_tokens: int = 0  # prompt tokens found in the prefix cache instead of prefilled
     preemptions: int = 0
     batch_sizes: list[int] = field(default_factory=list)
 
@@ -90,7 +94,9 @@ class Engine:
     ) -> None:
         self.model = model
         self.config = config
-        self.cache = model.new_paged_cache(config.num_blocks, config.block_size)
+        self.cache = model.new_paged_cache(
+            config.num_blocks, config.block_size, prefix_caching=config.prefix_caching
+        )
         self.scheduler = Scheduler(
             self.cache,
             SchedulerConfig(
@@ -143,9 +149,11 @@ class Engine:
         for item in out.scheduled:
             seq = item.seq
             if item.prefill:
-                feed = seq.tokens
+                feed = seq.tokens[item.cached :]
                 self.stats.prefill_tokens += len(feed)
-                self.stats.recomputed_tokens += len(seq.output)
+                self.stats.cached_tokens += item.cached
+                # Output tokens fed again after a preemption, beyond the prompt.
+                self.stats.recomputed_tokens += len(feed) - max(0, len(seq.prompt) - item.cached)
             else:
                 feed = seq.output[-1:]
                 self.stats.decode_tokens += 1
