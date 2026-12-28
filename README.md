@@ -56,7 +56,15 @@ python bench/prefix_cache.py
 
 With 100 requests that share a 96-token system prompt, caching skipped 76% of the prompt tokens: 2,566 went through the model instead of 10,630. The first batch of 16 still prefilled the system prompt, since none of it was cached yet; the other 84 found it. On the tiny CPU model the median time to first token fell from 127 ms to 74 ms. That is only the bookkeeping saved on a model this small, and the timings vary by tens of percent between runs; on a real model, where a prefill token costs real compute, the skipped share is what matters.
 
-Chunked prefill and serving are not written yet.
+- Chunked prefill: a long prompt no longer has to fit in one forward pass. The scheduler gives it as many tokens per step as the step's token budget (`max_num_batched_tokens`) has left after the decodes, and only the step that feeds the last of them samples a token. A prompt longer than the budget, which used to be rejected, now runs in pieces, and the users already decoding get a token every step while it does. Each sequence counts the tokens whose keys and values are already cached, so prefix-cache hits, recomputes after a preemption and chunks are all the same thing: feed the tokens after that count. It is on by default (`EngineConfig(chunked_prefill=False)` turns it off). Tests check prompts five times the budget split and sample exactly once, decodes running every step beside a prefill, a short request joining in the step that finishes the prompt ahead of it, a preempted half-done prefill starting over, a random load of long prompts in a small cache that never goes over budget or loses a block, and every request matching what it produces alone with a 12-token budget, preemptions included.
+
+```sh
+python bench/chunked_prefill.py
+```
+
+With eight users decoding and 1,500-token prompts arriving, prefilling each prompt whole left the eight users waiting up to 10 seconds for their next token on a small random model on CPU. Chunks of 256 cut the worst wait to 1.4 seconds and chunks of 64 to 0.4 seconds; the median wait went from 9.9 ms to 13.8 ms. Part of the 10 seconds comes from this engine's batched attention, which pads every sequence in a step to the longest one, so these numbers exaggerate the stall a production engine would see. [bench/RESULTS.md](bench/RESULTS.md) has the full table and why.
+
+Serving is not written yet.
 
 ## Running the tests
 
@@ -75,7 +83,7 @@ pytest -q
 - [x] 2. Generation: contiguous KV cache, greedy decoding, sampling options
 - [x] 3. Paged KV cache: block manager and block-table attention
 - [x] 4. Continuous batching: scheduler, admission control, preemption
-- [ ] 5. Prefix caching with copy-on-write, chunked prefill
+- [x] 5. Prefix caching with copy-on-write, chunked prefill
 - [ ] 6. Serving: OpenAI-compatible API, streaming, cancellation, metrics, load generator
 - [ ] 7. Optimizations: int8 weight-only quantization (speculative decoding optional)
 - [ ] 8. Benchmarks against naive and static batching (run on a rented GPU)

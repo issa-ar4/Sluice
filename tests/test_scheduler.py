@@ -2,7 +2,7 @@
 
 The tests play the engine's part themselves: after each ``schedule()`` they
 take the blocks the scheduled tokens need, the way the forward pass will,
-and append one output token to each decoding sequence.
+and append an output token to each sequence the step samples for.
 """
 
 import random
@@ -31,7 +31,7 @@ def run_step(s: Scheduler) -> list[tuple[int, int, bool]]:
     out = s.schedule()
     for item in out.scheduled:
         s.cache.manager.append(item.seq.seq_id, item.num_tokens)
-        if not item.prefill:
+        if item.sample:
             item.seq.output.append(7)
     return [(i.seq.seq_id, i.num_tokens, i.prefill) for i in out.scheduled]
 
@@ -130,13 +130,13 @@ def test_preempted_sequences_come_back_first_and_recompute():
     run_step(s)
     run_step(s)
     victim = s.running[0]
-    assert victim.tokens == list(range(1, 7)) + [7, 7]
+    assert victim.tokens == list(range(1, 7)) + [7, 7, 7]  # the prefill sampled one too
     s.add(seq(1, 3))
     s.preempt(victim)
     assert victim.status is SeqStatus.PREEMPTED and victim.preemptions == 1
     assert 0 not in s.cache and s.cache.num_free_blocks == 16
-    # It is admitted before the newer request and prefills all 8 tokens.
-    assert run_step(s) == [(0, 8, True), (1, 3, True)]
+    # It is admitted before the newer request and prefills all 9 tokens.
+    assert run_step(s) == [(0, 9, True), (1, 3, True)]
     assert victim.status is SeqStatus.RUNNING
     with pytest.raises(ValueError):
         s.preempt(seq(9, 2))
@@ -190,7 +190,7 @@ def test_random_load_never_overcommits_and_drains(seed):
             want = need.blocks_needed(item.num_tokens) if need else blocks_for(item.num_tokens, BS)
             assert want <= s.cache.num_free_blocks
             s.cache.manager.append(item.seq.seq_id, item.num_tokens)
-            if not item.prefill:
+            if item.sample:
                 item.seq.output.append(7)
             if len(item.seq.output) >= item.seq.max_tokens:
                 s.finish(item.seq, "length")

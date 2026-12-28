@@ -3,8 +3,9 @@
 Each step:
 
 1. The scheduler picks the batch: a decode for each running request, then
-   prefills for newly admitted ones. When decodes don't fit in memory it
-   preempts the newest requests first.
+   the next chunk of prefills under way, then prefills for newly admitted
+   ones. When decodes don't fit in memory it preempts the newest requests
+   first.
 2. The engine runs one batched forward pass. A decoding request feeds the
    token it sampled last step; a request being admitted feeds its prompt, or,
    if it was preempted, its prompt plus everything it has generated, which
@@ -48,6 +49,8 @@ class EngineConfig:
     # Run batches start to end instead of admitting requests as others
     # finish: the static-batching baseline.
     static_batching: bool = False
+    # Split long prompts across steps so they don't stall decoding.
+    chunked_prefill: bool = True
 
 
 @dataclass
@@ -79,8 +82,10 @@ class EngineStats:
     decode_tokens: int = 0
     recomputed_tokens: int = 0  # prefill tokens spent rebuilding preempted caches
     cached_tokens: int = 0  # prompt tokens found in the prefix cache instead of prefilled
+    prefill_chunks: int = 0  # prefill pieces that weren't the last of their prompt
     preemptions: int = 0
     batch_sizes: list[int] = field(default_factory=list)
+    step_tokens: list[int] = field(default_factory=list)  # tokens fed in each forward pass
 
 
 class Engine:
@@ -105,6 +110,7 @@ class Engine:
                 watermark_blocks=config.watermark_blocks,
                 max_model_len=model.cfg.max_position_embeddings,
                 admit_only_when_idle=config.static_batching,
+                chunked_prefill=config.chunked_prefill,
             ),
         )
         self.eos_token_id = eos_token_id
@@ -148,14 +154,15 @@ class Engine:
         tokens, views = [], []
         for item in out.scheduled:
             seq = item.seq
+            end = item.start + item.num_tokens
+            feed = seq.tokens[item.start : end]
             if item.prefill:
-                feed = seq.tokens[item.cached :]
                 self.stats.prefill_tokens += len(feed)
                 self.stats.cached_tokens += item.cached
+                self.stats.prefill_chunks += not item.sample
                 # Output tokens fed again after a preemption, beyond the prompt.
-                self.stats.recomputed_tokens += len(feed) - max(0, len(seq.prompt) - item.cached)
+                self.stats.recomputed_tokens += max(0, end - max(item.start, len(seq.prompt)))
             else:
-                feed = seq.output[-1:]
                 self.stats.decode_tokens += 1
             if len(feed) != item.num_tokens:
                 raise AssertionError(
@@ -164,9 +171,11 @@ class Engine:
             tokens.append(torch.tensor(feed, dtype=torch.long, device=device))
             views.append(self.cache.sequence(seq.seq_id))
         self.stats.batch_sizes.append(len(tokens))
+        self.stats.step_tokens.append(out.num_tokens)
         logits = self.model.forward_batch(tokens, views)
         for item, rows in zip(out.scheduled, logits, strict=True):
-            results.append(self._advance(item.seq, rows[-1]))
+            if item.sample:  # a prefill chunk before the last has nothing to sample
+                results.append(self._advance(item.seq, rows[-1]))
         return results
 
     def _advance(self, seq: SchedSeq, logits: torch.Tensor) -> RequestOutput:

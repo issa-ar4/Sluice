@@ -1,10 +1,17 @@
 """The scheduler: three queues and the rules for moving sequences between them.
 
 Every step the engine asks the scheduler which sequences to run and how many
-tokens each brings. A running sequence brings one token (decode). A newly
-admitted one brings its whole prompt (prefill), or, if it was preempted
-earlier, its prompt plus everything it had generated, since its KV cache was
-thrown away and must be recomputed.
+tokens each brings. A decoding sequence brings one token. A newly admitted
+one brings its prompt (prefill), or, if it was preempted earlier, its prompt
+plus everything it had generated, since its KV cache was thrown away and
+must be recomputed. Each sequence counts the tokens whose keys and values
+are in the cache (``num_computed``), and a step feeds the tokens after them.
+
+With chunked prefill on, a prefill may be split across steps: each step it
+takes as many of its remaining tokens as the step's token budget has left,
+and only the step that feeds the last of them samples a token. A long prompt
+then shares every step with the decodes already running, instead of filling
+one step on its own while they wait.
 
 The order of decisions in a step:
 
@@ -15,18 +22,24 @@ The order of decisions in a step:
    until the token fits. If the sequence that needs the block is itself the
    newest, it is the one preempted. Preempting the newest costs the least
    work to redo and never starves the oldest requests.
-2. If nobody was preempted this step, new work is admitted,
-   preempted sequences before waiting ones, each queue first come first
-   served. Admission stops at the first sequence that doesn't fit, so a long
-   prompt at the head of the queue isn't overtaken forever by short ones
-   behind it.
+2. If nobody was preempted this step, prefills already under way get their
+   next chunk, oldest first, as much as the budget and free memory allow.
+   Each one also sets aside the blocks its whole remaining prompt needs
+   before anything new is admitted. A chunk takes all the budget the decodes
+   leave unless it is the prompt's last, so in practice a new request joins
+   in the step that finishes the prompt ahead of it.
+3. Then new work is admitted, preempted sequences before waiting ones, each
+   queue first come first served. Admission stops at the first sequence that
+   doesn't fit, so a long prompt at the head of the queue isn't overtaken
+   forever by short ones behind it.
 
-A sequence fits if the batch has a slot (``max_num_seqs``), the step's token
-budget covers its prefill (``max_num_batched_tokens``), and its blocks fit in
-the free memory while leaving ``watermark_blocks`` spare, so the sequences
-already running can keep growing for a while without being preempted. A
-request that could never fit, even into an empty cache, is rejected instead
-of waiting forever.
+A sequence fits if the batch has a slot (``max_num_seqs`` running at once),
+the step's token budget covers its prefill (``max_num_batched_tokens``; with
+chunked prefill, any tokens left in the budget will do), and the blocks for
+its whole prompt fit in the free memory while leaving ``watermark_blocks``
+spare, so the sequences already running can keep growing for a while without
+being preempted. A request that could never fit, even into an empty cache,
+is rejected instead of waiting forever.
 
 The scheduler only decides. It checks free blocks but doesn't take them: the
 forward pass takes them when it writes the tokens, which it can always do
@@ -69,6 +82,8 @@ class Sequence:
     finish_reason: str | None = None
     arrival: int = 0  # admission order breaks ties; set by the scheduler
     preemptions: int = 0
+    num_computed: int = 0  # tokens whose keys and values are in the cache
+    prefilling: bool = False  # admitted, with prompt tokens still to feed
 
     @property
     def tokens(self) -> list[int]:
@@ -90,6 +105,9 @@ class SchedulerConfig:
     # finished, so a batch runs start to end together. The baseline that
     # continuous batching is measured against.
     admit_only_when_idle: bool = False
+    # Split prefills across steps to fit the token budget, instead of
+    # requiring a whole prompt to fit in one step.
+    chunked_prefill: bool = False
 
     def __post_init__(self) -> None:
         if self.max_num_seqs <= 0 or self.watermark_blocks < 0:
@@ -102,9 +120,11 @@ class SchedulerConfig:
 @dataclass(frozen=True)
 class Scheduled:
     seq: Sequence
-    num_tokens: int  # new tokens this step: the tokens to prefill, or 1 to decode
+    num_tokens: int  # new tokens this step: a prefill or a chunk of one, or 1 to decode
     prefill: bool
     cached: int = 0  # prompt tokens found in the prefix cache, not fed again
+    start: int = 0  # position of the first token fed: seq.tokens[start : start + num_tokens]
+    sample: bool = True  # False for a prefill chunk that isn't the last
 
 
 @dataclass
@@ -195,7 +215,7 @@ class Scheduler:
         # fits runs; generation stops at the last position, as it does alone.
         if limit is not None and len(seq.prompt) > limit:
             return "too_long"
-        if need > self.config.max_num_batched_tokens:
+        if need > self.config.max_num_batched_tokens and not self.config.chunked_prefill:
             return "prompt_over_budget"
         usable = self.cache.manager.allocator.num_blocks - self.config.watermark_blocks
         if blocks_for(need + 1, self._block_size) > usable:
@@ -210,9 +230,9 @@ class Scheduler:
         budget = self.config.max_num_batched_tokens
 
         # 1. Decodes, oldest first, preempting the newest when memory runs out.
-        i = 0
-        while i < len(self.running):
-            seq = self.running[i]
+        for seq in list(self.running):
+            if seq.status is not SeqStatus.RUNNING or seq.prefilling:
+                continue  # preempted earlier in this loop, or still prefilling
             need = self._new_blocks(seq, 1)
             while need > free and self.running[-1] is not seq:
                 victim = self.running[-1]
@@ -222,18 +242,30 @@ class Scheduler:
             if need > free:
                 self.preempt(seq)  # the newest, and still no room
                 out.preempted.append(seq)
-                continue  # running shifted down; i now names the next one
-            out.scheduled.append(Scheduled(seq, 1, prefill=False))
+                continue
+            out.scheduled.append(Scheduled(seq, 1, prefill=False, start=seq.num_computed))
+            seq.num_computed += 1
             free -= need
             budget -= 1
-            i += 1
         if out.preempted:
             return out
+
+        # 2. Prefills already under way take their next chunk.
+        for seq in list(self.running):
+            if not seq.prefilling:
+                continue
+            remaining = len(seq.tokens) - seq.num_computed
+            reserve = self._new_blocks(seq, remaining)
+            n = self._fitting(seq, min(remaining, budget), free)
+            if n > 0:
+                self._schedule_prefill(out, seq, n)
+                budget -= n
+            free -= reserve
 
         if self.config.admit_only_when_idle and self.running:
             return out
 
-        # 2. Admission: preempted first, then waiting, in arrival order.
+        # 3. Admission: preempted first, then waiting, in arrival order.
         for queue in (self.preempted, self.waiting):
             while queue:
                 seq = queue[0]
@@ -248,12 +280,13 @@ class Scheduler:
                 hit = self.cache.cached_prefix(tokens)
                 allocator = self.cache.manager.allocator
                 cached = len(hit) * self._block_size
-                n = len(tokens) - cached
+                remaining = len(tokens) - cached
+                n = min(remaining, budget) if self.config.chunked_prefill else remaining
                 blocks = blocks_for(len(tokens), self._block_size) - len(hit)
                 blocks += sum(1 for b in hit if allocator.refcount(b) == 0)
                 fits = (
-                    len(out.scheduled) < self.config.max_num_seqs
-                    and n <= budget
+                    len(self.running) < self.config.max_num_seqs
+                    and 0 < n <= budget
                     and blocks + self.config.watermark_blocks <= free
                 )
                 if not fits:
@@ -262,11 +295,34 @@ class Scheduler:
                 if hit:
                     self.cache.attach_prefix(seq.seq_id, tokens, hit)
                 seq.status = SeqStatus.RUNNING
+                seq.num_computed = cached
                 self.running.append(seq)
-                out.scheduled.append(Scheduled(seq, n, prefill=True, cached=cached))
+                self._schedule_prefill(out, seq, n, cached)
                 free -= blocks
                 budget -= n
         return out
+
+    def _schedule_prefill(
+        self, out: SchedulerOutput, seq: Sequence, n: int, cached: int = 0
+    ) -> None:
+        """Feed the next ``n`` of a sequence's uncomputed tokens; sample if they are the last."""
+        last = seq.num_computed + n == len(seq.tokens)
+        out.scheduled.append(
+            Scheduled(seq, n, prefill=True, cached=cached, start=seq.num_computed, sample=last)
+        )
+        seq.num_computed += n
+        seq.prefilling = not last
+
+    def _fitting(self, seq: Sequence, n: int, free: int) -> int:
+        """The most of the next ``n`` tokens whose blocks fit in ``free``."""
+        lo, hi = 0, n
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if self._new_blocks(seq, mid) <= free:
+                lo = mid
+            else:
+                hi = mid - 1
+        return lo
 
     def _pop(self, queue: deque[Sequence] | list[Sequence]) -> None:
         if isinstance(queue, deque):
@@ -285,6 +341,7 @@ class Scheduler:
             raise ValueError(f"sequence {seq.seq_id} is not running")
         self.running.remove(seq)
         self._release(seq)
+        seq.num_computed, seq.prefilling = 0, False
         seq.status = SeqStatus.PREEMPTED
         seq.preemptions += 1
         self.preempted.append(seq)
