@@ -84,6 +84,7 @@ class EngineStats:
     cached_tokens: int = 0  # prompt tokens found in the prefix cache instead of prefilled
     prefill_chunks: int = 0  # prefill pieces that weren't the last of their prompt
     preemptions: int = 0
+    aborted: int = 0  # requests cancelled before they finished
     batch_sizes: list[int] = field(default_factory=list)
     step_tokens: list[int] = field(default_factory=list)  # tokens fed in each forward pass
 
@@ -138,6 +139,26 @@ class Engine:
             return request_id
         self.scheduler.add(seq)
         return request_id
+
+    def abort(self, request_id: int) -> bool:
+        """Stop a request wherever it is, waiting, prefilling, decoding or
+        preempted, and give its blocks back at once. Its result keeps the
+        tokens it produced, with finish reason "abort". Returns False if the
+        request is unknown or already finished."""
+        req = self.requests.get(request_id)
+        if req is None or req.seq.done:
+            return False
+        self.scheduler.finish(req.seq, "abort")
+        self.stats.aborted += 1
+        return True
+
+    def text(self, request_id: int) -> str | None:
+        """The request's decoded text so far, cut before a stop string that
+        ended it; None if the engine has no decode function."""
+        return self.requests[request_id].text
+
+    def stop_strings(self, request_id: int) -> tuple[str, ...]:
+        return tuple(self.requests[request_id].params.stop)
 
     def has_unfinished(self) -> bool:
         return self.scheduler.has_work()

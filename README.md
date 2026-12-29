@@ -64,7 +64,18 @@ python bench/chunked_prefill.py
 
 With eight users decoding and 1,500-token prompts arriving, prefilling each prompt whole left the eight users waiting up to 10 seconds for their next token on a small random model on CPU. Chunks of 256 cut the worst wait to 1.4 seconds and chunks of 64 to 0.4 seconds; the median wait went from 9.9 ms to 13.8 ms. Part of the 10 seconds comes from this engine's batched attention, which pads every sequence in a step to the longest one, so these numbers exaggerate the stall a production engine would see. [bench/RESULTS.md](bench/RESULTS.md) has the full table and why.
 
-Serving is not written yet.
+- Streaming and cancellation: `StreamingEngine` runs the engine on its own thread, stepping whenever there is work. Any thread can `submit` a request and gets a stream back that yields each token as soon as the step that made it finishes, with the new text when the engine has a decode function, then a last event saying why it ended. Streams work with `for` and with `async for`, so a web server can wait on one without blocking its event loop. `cancel()`, or leaving a `with` block around the stream, stops the request wherever it is (queued, halfway through a chunked prefill, decoding or preempted) and frees its cache blocks before the next step. Streamed text is held back where it could still change: a character whose bytes haven't all arrived, or the start of what might turn out to be a stop string, so a client never receives text it later has to take back. Tests stream ten requests from ten threads and check each against generating it alone, cancel one mid-answer while three others finish unaffected, cancel one request in the queue and one mid-prefill and check every block comes back, check streamed text adds up to the final text and never shows any of a stop string, and check that an engine failure reaches every reader.
+
+```python
+from sluice.engine import Engine, StreamingEngine
+
+with StreamingEngine(Engine(model, decode=tokenizer.decode)) as engine:
+    with engine.submit(prompt_ids, SamplingParams(max_tokens=200)) as stream:
+        for event in stream:
+            print(event.text, end="", flush=True)
+```
+
+The HTTP server is not written yet.
 
 ## Running the tests
 
