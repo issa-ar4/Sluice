@@ -15,6 +15,7 @@ from pathlib import Path
 from sluice.engine import Engine, EngineConfig, StreamingEngine
 from sluice.model.llama import Llama
 from sluice.server.app import ServerConfig, create_app
+from sluice.server.chat import ChatTemplate
 from sluice.tokenizer import Tokenizer
 
 
@@ -25,8 +26,8 @@ class TokenizerCodec:
     def __init__(self, tok: Tokenizer) -> None:
         self.tok = tok
 
-    def encode(self, text: str) -> list[int]:
-        return self.tok.encode(text)
+    def encode(self, text: str, add_special_tokens: bool = True) -> list[int]:
+        return self.tok.encode(text, add_special_tokens=add_special_tokens)
 
     def decode(self, ids: list[int]) -> str:
         return self.tok.decode(list(ids))
@@ -45,7 +46,13 @@ def build(model_dir: str | Path, config: EngineConfig | None = None, name: str |
         model_name=name or Path(model_dir).name,
         max_model_len=model.cfg.max_position_embeddings,
     )
-    return create_app(engine, codec, server), engine
+    chat = ChatTemplate.from_pretrained(model_dir)
+    stop_ids = []
+    if chat is not None and chat.eos_token:
+        end = tok.inner.token_to_id(chat.eos_token)
+        if end is not None:
+            stop_ids.append(end)
+    return create_app(engine, codec, server, chat=chat, chat_stop_ids=stop_ids), engine
 
 
 def main(argv: list[str] | None = None) -> None:

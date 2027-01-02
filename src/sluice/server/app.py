@@ -29,11 +29,12 @@ from fastapi.responses import JSONResponse, StreamingResponse
 
 from sluice.engine import RequestStream, StreamingEngine
 from sluice.sampling import SamplingParams
-from sluice.server.protocol import APIError, CompletionRequest, SamplingFields
+from sluice.server.chat import ChatTemplate, ChatTemplateError
+from sluice.server.protocol import APIError, ChatRequest, CompletionRequest, SamplingFields
 
 
 class Codec(Protocol):
-    def encode(self, text: str) -> list[int]: ...
+    def encode(self, text: str, add_special_tokens: bool = True) -> list[int]: ...
     def decode(self, ids: list[int]) -> str: ...
 
 
@@ -92,7 +93,12 @@ def create_app(
     codec: Codec,
     config: ServerConfig,
     clock: Callable[[], float] = time.time,
+    chat: ChatTemplate | None = None,
+    chat_stop_ids: Sequence[int] = (),
 ) -> FastAPI:
+    """``chat`` is the model's chat template; without one the chat endpoint
+    answers 400. ``chat_stop_ids`` are the end-of-turn tokens chat replies
+    stop at, besides the engine's EOS."""
     app = FastAPI(title="Sluice", docs_url=None, redoc_url=None)
     ids = itertools.count(1)
     app.state.engine, app.state.codec, app.state.config = engine, codec, config
@@ -161,14 +167,79 @@ def create_app(
             )
         text, reason, n = await collect(stream, request)
         out = chunk(text, reason)
-        out["usage"] = {
-            "prompt_tokens": len(prompt),
-            "completion_tokens": n,
-            "total_tokens": len(prompt) + n,
-        }
+        out["usage"] = usage(len(prompt), n)
         return out
 
+    @app.post("/v1/chat/completions")
+    async def chat_completions(body: ChatRequest, request: Request):
+        check_model(body)
+        if chat is None:
+            raise APIError(
+                400, f"{config.model_name!r} has no chat template; use /v1/completions", "messages"
+            )
+        try:
+            text = chat.render([m.model_dump() for m in body.messages])
+        except ChatTemplateError as exc:
+            raise APIError(400, str(exc), "messages") from exc
+        prompt = codec.encode(text, add_special_tokens=False)
+        params = sampling_params(body, len(prompt), config, chat_stop_ids)
+        stream = submit(prompt, params)
+        rid = f"chatcmpl-{next(ids)}"
+        created = int(clock())
+
+        def chunk(delta: dict, finish: str | None) -> dict:
+            return {
+                "id": rid,
+                "object": "chat.completion.chunk",
+                "created": created,
+                "model": config.model_name,
+                "choices": [
+                    {"index": 0, "delta": delta, "logprobs": None, "finish_reason": finish}
+                ],
+            }
+
+        if body.stream:
+
+            async def events() -> AsyncIterator[bytes]:
+                # OpenAI's stream opens with the role, then sends content.
+                yield sse(chunk({"role": "assistant", "content": ""}, None))
+                pieces = stream_events(
+                    stream, lambda t, finish: chunk({"content": t} if t else {}, finish)
+                )
+                async for event in pieces:
+                    yield event
+
+            return StreamingResponse(
+                events(),
+                media_type="text/event-stream",
+                headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+            )
+        answer, reason, n = await collect(stream, request)
+        return {
+            "id": rid,
+            "object": "chat.completion",
+            "created": created,
+            "model": config.model_name,
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {"role": "assistant", "content": answer},
+                    "logprobs": None,
+                    "finish_reason": reason,
+                }
+            ],
+            "usage": usage(len(prompt), n),
+        }
+
     return app
+
+
+def usage(prompt: int, completion: int) -> dict:
+    return {
+        "prompt_tokens": prompt,
+        "completion_tokens": completion,
+        "total_tokens": prompt + completion,
+    }
 
 
 async def collect(stream: RequestStream, request: Request) -> tuple[str, str | None, int]:

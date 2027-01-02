@@ -75,15 +75,20 @@ with StreamingEngine(Engine(model, decode=tokenizer.decode)) as engine:
             print(event.text, end="", flush=True)
 ```
 
-The HTTP server is not written yet.
-
 - OpenAI-compatible completions: `python -m sluice.server --model DIR` loads a Hugging Face model directory and serves `POST /v1/completions` and `GET /v1/models` with FastAPI. A request's prompt is text or token ids; it takes `max_tokens`, `temperature`, `top_p`, `top_k`, `repetition_penalty`, `seed` and up to four `stop` strings, and answers with OpenAI's response shape and token counts. With `"stream": true` the answer comes as server-sent events, one `data:` line per piece of text as the engine produces it, the finish reason on the last, then `data: [DONE]`. Every request goes to the one engine thread as it arrives and joins the running batch at the next step, and a client that disconnects mid-stream has its request cancelled and its cache blocks freed. Anything Sluice can't honour, such as `n` above 1, `logprobs`, `best_of` or an unknown model name, gets an OpenAI-style error rather than being ignored, and so do prompts that don't fit the model's context. Tests check the answer matches running the model directly, streamed pieces add up to the whole answer, stop strings cut the text in both modes, every bad request gets the right status and names the field, six concurrent requests share the batch and each gets its own right answer, a client that leaves cancels its request, and a model directory with a real tokenizer serves end to end.
 
 ```sh
 pip install -e ".[serve]"
-python -m sluice.server --model models/SmolLM2-135M --port 8000
+python -m sluice.server --model models/SmolLM2-360M-Instruct --port 8000
 curl -N localhost:8000/v1/completions -H 'content-type: application/json' \
   -d '{"prompt": "The capital of France is", "max_tokens": 20, "stream": true}'
+```
+
+- Chat completions: `POST /v1/chat/completions` takes a list of system, user and assistant messages and lays them out the way the model was fine-tuned to read them, by rendering the chat template from the model's `tokenizer_config.json` with Jinja, as `transformers` does, in Jinja's sandbox since the template comes from a download. The prompt ends where the assistant's turn starts, is tokenized without adding special tokens (the template already has them), and the reply stops at the template's end-of-turn token, `<|im_end|>` for SmolLM2, as well as at EOS. Replies and streamed chunks have OpenAI's chat shapes: the stream opens with the assistant's role, then sends content. A model with no chat template answers chat requests with a 400. Tests render a ChatML layout exactly, check templates see the BOS and EOS strings and can refuse a conversation, can't reach Python internals through the sandbox, load from every form `tokenizer_config.json` uses, and that a chat reply matches running the rendered prompt, stops at the end-of-turn token, streams pieces that add up to it, and that bad messages are refused.
+
+```sh
+curl localhost:8000/v1/chat/completions -H 'content-type: application/json' \
+  -d '{"messages": [{"role": "user", "content": "Name three rivers in Africa."}], "max_tokens": 60}'
 ```
 
 ## Running the tests

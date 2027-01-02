@@ -77,3 +77,17 @@ class CompletionRequest(SamplingFields):
     echo: Literal[False] = False
     logprobs: None = None
     suffix: None = None
+
+
+class ChatMessage(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    role: Literal["system", "user", "assistant"]
+    content: str
+
+
+class ChatRequest(SamplingFields):
+    """POST /v1/chat/completions."""
+
+    messages: list[ChatMessage] = Field(min_length=1)
+    logprobs: Literal[False] | None = None

@@ -31,7 +31,7 @@ def letters(tokens):
 class Codec:
     """Each letter is one token: a-z are ids 3..28."""
 
-    def encode(self, text):
+    def encode(self, text, add_special_tokens=True):
         return [3 + (ord(c) - 97) % 26 for c in text.lower() if c.isalpha()]
 
     def decode(self, ids):
