@@ -77,6 +77,15 @@ with StreamingEngine(Engine(model, decode=tokenizer.decode)) as engine:
 
 The HTTP server is not written yet.
 
+- OpenAI-compatible completions: `python -m sluice.server --model DIR` loads a Hugging Face model directory and serves `POST /v1/completions` and `GET /v1/models` with FastAPI. A request's prompt is text or token ids; it takes `max_tokens`, `temperature`, `top_p`, `top_k`, `repetition_penalty`, `seed` and up to four `stop` strings, and answers with OpenAI's response shape and token counts. With `"stream": true` the answer comes as server-sent events, one `data:` line per piece of text as the engine produces it, the finish reason on the last, then `data: [DONE]`. Every request goes to the one engine thread as it arrives and joins the running batch at the next step, and a client that disconnects mid-stream has its request cancelled and its cache blocks freed. Anything Sluice can't honour, such as `n` above 1, `logprobs`, `best_of` or an unknown model name, gets an OpenAI-style error rather than being ignored, and so do prompts that don't fit the model's context. Tests check the answer matches running the model directly, streamed pieces add up to the whole answer, stop strings cut the text in both modes, every bad request gets the right status and names the field, six concurrent requests share the batch and each gets its own right answer, a client that leaves cancels its request, and a model directory with a real tokenizer serves end to end.
+
+```sh
+pip install -e ".[serve]"
+python -m sluice.server --model models/SmolLM2-135M --port 8000
+curl -N localhost:8000/v1/completions -H 'content-type: application/json' \
+  -d '{"prompt": "The capital of France is", "max_tokens": 20, "stream": true}'
+```
+
 ## Running the tests
 
 Requires Python 3.12. Tests run on CPU and use tiny random checkpoints, so they never download a model. `transformers` is installed with the dev extras as the reference to compare against.

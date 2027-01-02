@@ -20,7 +20,7 @@ Milestones from docs/SPEC.md split into 26 steps, each sized for one run. A run 
 - [x] Step 14 · M5 · Prefix caching with copy-on-write
 - [x] Step 15 · M5 · Chunked prefill
 - [x] Step 16 · M6 · Engine output streams and mid-generation cancellation
-- [ ] Step 17 · M6 · FastAPI `/v1/completions` with server-sent-event streaming
+- [x] Step 17 · M6 · FastAPI `/v1/completions` with server-sent-event streaming
 - [ ] Step 18 · M6 · `/v1/chat/completions` with the model's chat template
 - [ ] Step 19 · M6 · `/metrics`: queue depth, KV blocks in use, tokens/s, time to first token, time between tokens
 - [ ] Step 20 · M6 · Load generator replaying realistic prompt and response lengths
