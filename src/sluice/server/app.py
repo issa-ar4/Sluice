@@ -25,7 +25,7 @@ from typing import Protocol
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from sluice.engine import RequestStream, StreamingEngine
 from sluice.sampling import SamplingParams
@@ -128,6 +128,10 @@ def create_app(
             raise APIError(400, str(exc), "prompt") from exc
         except RuntimeError as exc:
             raise APIError(503, str(exc)) from exc
+
+    @app.get("/metrics")
+    async def metrics() -> Response:
+        return Response(render_metrics(engine), media_type="text/plain; version=0.0.4")
 
     @app.get("/v1/models")
     async def models() -> dict:
@@ -278,3 +282,33 @@ async def stream_events(
                 yield sse(chunk(event.text, None))
     finally:
         stream.cancel()
+
+
+def render_metrics(engine: StreamingEngine) -> str:
+    """Prometheus text for the engine. The queue lengths and block counts
+    are read without stopping the engine thread: each is one length or
+    counter, so a scrape sees a value from just before or just after a step,
+    never a torn one."""
+    e = engine.engine
+    sched, blocks = e.scheduler, e.cache.manager.allocator
+    gauges = {
+        "sluice_requests_waiting": ("Requests queued, not yet started.", len(sched.waiting)),
+        "sluice_requests_running": ("Requests in the running batch.", len(sched.running)),
+        "sluice_requests_preempted": (
+            "Requests that gave their cache back and wait to resume.",
+            len(sched.preempted),
+        ),
+        "sluice_kv_blocks_used": ("KV cache blocks held by requests.", blocks.num_used),
+        "sluice_kv_blocks_total": ("KV cache blocks in all.", blocks.num_blocks),
+    }
+    st = e.stats
+    counters = {
+        "sluice_prefill_tokens_total": ("Prompt tokens run through the model.", st.prefill_tokens),
+        "sluice_prefix_cache_hit_tokens_total": (
+            "Prompt tokens found in the prefix cache.",
+            st.cached_tokens,
+        ),
+        "sluice_preemptions_total": ("Times a request was preempted.", st.preemptions),
+        "sluice_steps_total": ("Forward passes.", st.steps),
+    }
+    return engine.metrics.render(gauges, counters)

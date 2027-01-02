@@ -91,6 +91,8 @@ curl localhost:8000/v1/chat/completions -H 'content-type: application/json' \
   -d '{"messages": [{"role": "user", "content": "Name three rivers in Africa."}], "max_tokens": 60}'
 ```
 
+- Metrics: `GET /metrics` serves Prometheus's text format. Gauges give the requests waiting, running and preempted and the KV cache blocks in use out of the total, read from the engine at scrape time; a histogram gives time to first token, measured from submission so it includes queueing, and another the time between consecutive tokens of a request; and there are tokens per second over the last ten seconds, tokens generated, requests finished by reason, prompt tokens run and found in the prefix cache, preemptions and forward passes. The streaming engine records each submission, token and ending as it happens, under one lock. Tests work the histograms and the token rate out by hand with a fake clock, check the text is valid Prometheus with cumulative buckets, check the endpoint's counts against three requests' token counts, and watch the queue and block gauges while one request runs and two wait.
+
 ## Running the tests
 
 Requires Python 3.12. Tests run on CPU and use tiny random checkpoints, so they never download a model. `transformers` is installed with the dev extras as the reference to compare against.

@@ -22,7 +22,7 @@ Milestones from docs/SPEC.md split into 26 steps, each sized for one run. A run 
 - [x] Step 16 · M6 · Engine output streams and mid-generation cancellation
 - [x] Step 17 · M6 · FastAPI `/v1/completions` with server-sent-event streaming
 - [x] Step 18 · M6 · `/v1/chat/completions` with the model's chat template
-- [ ] Step 19 · M6 · `/metrics`: queue depth, KV blocks in use, tokens/s, time to first token, time between tokens
+- [x] Step 19 · M6 · `/metrics`: queue depth, KV blocks in use, tokens/s, time to first token, time between tokens
 - [ ] Step 20 · M6 · Load generator replaying realistic prompt and response lengths
 - [ ] Step 21 · M7 · int8 weight-only quantization
 - [ ] Step 22 · M7 · Sustained load test that checks for leaked KV blocks

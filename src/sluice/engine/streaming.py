@@ -34,6 +34,7 @@ from dataclasses import dataclass
 from typing import TypeVar
 
 from sluice.engine.engine import Engine
+from sluice.engine.metrics import EngineMetrics
 from sluice.generate import Completion
 from sluice.sampling import GREEDY, SamplingParams
 
@@ -203,8 +204,9 @@ class RequestStream:
 class StreamingEngine:
     """An engine stepping on a background thread, with a stream per request."""
 
-    def __init__(self, engine: Engine) -> None:
+    def __init__(self, engine: Engine, metrics: EngineMetrics | None = None) -> None:
         self.engine = engine
+        self.metrics = metrics or EngineMetrics()
         self._cond = threading.Condition()  # guards the inbox and the flags
         self._inbox: list[tuple[Callable[[], object], Future]] = []
         self._streams: dict[int, RequestStream] = {}  # loop thread only
@@ -271,6 +273,7 @@ class StreamingEngine:
 
     def _add(self, prompt: Sequence[int], params: SamplingParams) -> RequestStream:
         request_id = self.engine.add_request(prompt, params)
+        self.metrics.submitted(request_id)
         stream = RequestStream(request_id, self)
         self._streams[request_id] = stream
         self._texts[request_id] = TextStreamer(params.stop)
@@ -288,6 +291,7 @@ class StreamingEngine:
         return True
 
     def _finish(self, request_id: int, event: StreamEvent) -> None:
+        self.metrics.ended(request_id, event.finish_reason)
         stream = self._streams.pop(request_id)
         self._texts.pop(request_id, None)
         stream._push(event, self.engine.result(request_id))
@@ -323,10 +327,18 @@ class StreamingEngine:
                 for _, fut in pending:
                     fut.set_exception(RuntimeError("the engine is stopped"))
                 for request_id in list(self._streams):
+                    self.metrics.ended(request_id, "error")
                     self._streams.pop(request_id)._push(
                         StreamEvent(None, None, True, "error"), None, exc
                     )
                 return
+            self.metrics.tokens_out(
+                [
+                    o.request_id
+                    for o in outputs
+                    if o.token is not None and o.request_id in self._streams
+                ]
+            )
             for out in outputs:
                 if out.request_id not in self._streams:
                     continue
